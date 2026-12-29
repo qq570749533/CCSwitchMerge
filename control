@@ -1,4 +1,4 @@
-Package: com.netskao.ccswitchdata
+Package: com.switchdata
 Name: Sim数据切换
 Version: 1.2-2
 Section: Tweaks
@@ -8,5 +8,5 @@ Pre-Depends: rootless-compat(>= 0.9)
 Architecture: iphoneos-arm64e
 Description: 控制中心切换双卡流量 + 5G/4G 合并模块（重写版）
 Author: 一个人的冬季
-Conflicts: netskao.cccellularrate
-Replaces: netskao.cccellularrate
+Conflicts: netskao.cccellularrate, com.netskao.ccswitchdata
+Replaces: netskao.cccellularrate, com.netskao.ccswitchdata
