@@ -13,7 +13,7 @@
 	<key>CCSettingsIconName</key>
 	<string>SettingsIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>netskao.ccswitchdatamodule</string>
+	<string>com.switchdata</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
