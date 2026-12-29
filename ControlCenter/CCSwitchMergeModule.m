@@ -15,6 +15,7 @@ extern char **environ;
 @implementation CCSwitchMergeModuleViewController {
     CoreTelephonyClient *_client;
     BOOL _expanded;
+    UILongPressGestureRecognizer *_ccsmPress;
 }
 - (CoreTelephonyClient *)client {
     if (!_client) {
@@ -60,64 +61,67 @@ extern char **environ;
     _expanded = NO;
 }
 - (BOOL)shouldBeginTransitionToExpandedContentModule { return YES; }
+- (BOOL)shouldPerformClickInteraction { return YES; }
+- (BOOL)shouldPerformHoverInteraction { return YES; }
 
-// 单击打开面板：把菜单长按手势时长压到近乎单击
+// 单击打开面板：
+// 上一版失败原因：给系统手势 KVC 伪造 state 调 _handlePressGesture:，
+// state 只读、伪造不生效（异常被吞），且 press 手势可能在 viewWillAppear 后才创建/被重置，
+// 0.05s 时长没真正落到生效的手势上。
+// 这版：自装一个真实的 0.01s 长按手势，Began 时把这个真实手势交给系统
+// _handlePressGesture:（state/location 都是真的），原生与 CC18/iOS27 走同一展开路径；
+// 同时反复把层级里所有长按手势时长压到 0.01 兜底。
 - (void)ccsm_makeTapToExpand {
     @try {
-        Class cls = self.class;
-        while (cls && cls != NSObject.class) {
-            Ivar ivar = class_getInstanceVariable(cls, "_pressGestureRecognizer");
-            if (ivar) {
-                id gesture = object_getIvar(self, ivar);
-                if ([gesture isKindOfClass:UILongPressGestureRecognizer.class])
-                    [(UILongPressGestureRecognizer *)gesture setMinimumPressDuration:0.05];
-                return;
+        NSMutableArray<UIView *> *stack = [NSMutableArray array];
+        if (self.view) [stack addObject:self.view];
+        // 容器视图上的手势也压（CC18 容器可能把长按装在 superview 上）
+        UIView *sup = self.view.superview;
+        for (int i = 0; sup && i < 3; i++, sup = sup.superview) [stack addObject:sup];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            for (UIGestureRecognizer *g in v.gestureRecognizers) {
+                if ([g isKindOfClass:UILongPressGestureRecognizer.class] &&
+                    g != _ccsmPress) {
+                    [(UILongPressGestureRecognizer *)g setMinimumPressDuration:0.01];
+                    [(UILongPressGestureRecognizer *)g setAllowableMovement:100];
+                }
             }
-            cls = class_getSuperclass(cls);
+            [stack addObjectsFromArray:v.subviews];
         }
     } @catch (__unused NSException *e) {}
 }
-- (void)ccsm_expand {
-    if (_expanded) return;
-    @try {
-        // 模拟系统长按展开手势的 Began/Ended，原生与 CC18/iOS27 容器都走同一展开路径
-        Class cls = self.class;
-        while (cls && cls != NSObject.class) {
-            Ivar ivar = class_getInstanceVariable(cls, "_pressGestureRecognizer");
-            if (ivar) {
-                id gesture = object_getIvar(self, ivar);
-                SEL handle = NSSelectorFromString(@"_handlePressGesture:");
-                if (gesture && [self respondsToSelector:handle]) {
-                    [gesture setValue:@(UIGestureRecognizerStateBegan) forKey:@"state"];
+- (void)ccsm_press:(UILongPressGestureRecognizer *)press {
+    if (press.state == UIGestureRecognizerStateBegan && !_expanded) {
+        @try {
+            SEL handle = NSSelectorFromString(@"_handlePressGesture:");
+            if ([self respondsToSelector:handle]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                    [self performSelector:handle withObject:gesture];
-                    [gesture setValue:@(UIGestureRecognizerStateEnded) forKey:@"state"];
-                    [self performSelector:handle withObject:gesture];
+                [self performSelector:handle withObject:press];
 #pragma clang diagnostic pop
-                    return;
-                }
-                break;
             }
-            cls = class_getSuperclass(cls);
-        }
-    } @catch (__unused NSException *e) {}
-}
-- (void)ccsm_tap:(UITapGestureRecognizer *)tap {
-    if (tap.state == UIGestureRecognizerStateEnded) [self ccsm_expand];
+        } @catch (__unused NSException *e) {}
+    }
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return YES; }
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self ccsm_makeTapToExpand];
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(ccsm_tap:)];
-    tap.cancelsTouchesInView = NO;
-    tap.delegate = (id<UIGestureRecognizerDelegate>)self;
-    [self.view addGestureRecognizer:tap];
+    _ccsmPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(ccsm_press:)];
+    _ccsmPress.minimumPressDuration = 0.01;
+    _ccsmPress.allowableMovement = 100;
+    _ccsmPress.cancelsTouchesInView = NO;
+    _ccsmPress.delegate = (id<UIGestureRecognizerDelegate>)self;
+    [self.view addGestureRecognizer:_ccsmPress];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self ccsm_makeTapToExpand];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (!_expanded) return;
+    if (!_expanded) { [self ccsm_makeTapToExpand]; return; }
     // 5G/4G 切换标题居中（对齐原版）
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:self.view];
     while (stack.count) {
@@ -141,8 +145,6 @@ extern char **environ;
 }
 // 兜底：单击未展开时经 contentModuleContext 请求展开
 - (void)buttonTapped:(id)sender forEvent:(id)event {
-    if (_expanded) return;
-    [self ccsm_expand];
     if (_expanded) return;
     @try {
         id context = nil;
