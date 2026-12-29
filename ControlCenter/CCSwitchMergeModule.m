@@ -36,7 +36,7 @@ extern char **environ;
                 [self setUseIndentedLayout:YES];
             if ([self respondsToSelector:@selector(setIndentation:)])
                 [self setIndentation:1];
-            [self setSelectedGlyphColor:UIColor.systemBlueColor];
+            [self setSelectedGlyphColor:UIColor.whiteColor];
             [self setSelected:YES];
         } @catch (__unused NSException *e) {}
     }
