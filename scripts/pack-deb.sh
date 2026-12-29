@@ -10,7 +10,7 @@ STAGE=".theos/_"
 [ -d "$STAGE" ] || { echo "缺少 ${STAGE}，先 make all/stage"; exit 1; }
 
 VERSION=$(awk '/^Version:/{print $2; exit}' control)
-PKG="com.netskao.ccswitchdata_${VERSION}_iphoneos-arm64e.deb"
+PKG="com.switchdata_${VERSION}_iphoneos-arm64e.deb"
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
