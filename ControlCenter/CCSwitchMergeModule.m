@@ -35,9 +35,9 @@ extern char **environ;
             if ([self respondsToSelector:@selector(setUseIndentedLayout:)])
                 [self setUseIndentedLayout:YES];
             if ([self respondsToSelector:@selector(setIndentation:)])
-                [self setIndentation:1];
-            [self setSelectedGlyphColor:UIColor.whiteColor];
-            [self setSelected:YES];
+                [self setIndentation:2];
+            // 对齐原版：未选中深灰底 + 白色 SIM 图标（选中态是白底，白图标会看不见）
+            [self setSelected:NO];
         } @catch (__unused NSException *e) {}
     }
     return self;
@@ -110,6 +110,8 @@ extern char **environ;
     } @catch (__unused NSException *e) {}
 }
 - (BOOL)_canShowWhileLocked { return YES; }
+// 始终未选中态，避免系统点按/展开时切白底导致白图标看不见
+- (void)setSelected:(BOOL)selected { [super setSelected:NO]; }
 
 - (void)switchSIM:(CTXPCServiceSubscriptionContext *)ctx {
     CoreTelephonyClient *client = [self client];
