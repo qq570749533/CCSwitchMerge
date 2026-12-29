@@ -1,6 +1,6 @@
 Package: com.switchdata
 Name: Sim数据切换
-Version: 1.2-3
+Version: 1.2-4
 Section: Tweaks
 Maintainer: 一个人的冬季
 Depends: firmware (>= 15.0), mobilesubstrate, com.opa334.ccsupport
