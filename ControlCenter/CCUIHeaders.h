@@ -23,6 +23,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NSInteger visibleMenuItems;
 @property (nonatomic, assign) NSInteger minimumMenuItems;
 @property (nonatomic, assign) BOOL useTallLayout;
+@property (nonatomic, assign) NSUInteger indentation;
+@property (nonatomic, weak, nullable) id contentModuleContext;
+- (void)setUseIndentedLayout:(BOOL)useIndentedLayout;
+- (void)buttonTapped:(nullable id)sender forEvent:(nullable id)event;
 - (void)setGlyphImage:(UIImage *)image;
 - (void)setSelectedGlyphColor:(UIColor *)color;
 - (void)setSelected:(BOOL)selected;
