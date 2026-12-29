@@ -27,6 +27,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) id contentModuleContext;
 - (void)setUseIndentedLayout:(BOOL)useIndentedLayout;
 - (void)buttonTapped:(nullable id)sender forEvent:(nullable id)event;
+- (void)didTransitionToExpandedContentMode:(BOOL)animated;
+- (void)willReturnToExpandedContentModule;
 - (void)setGlyphImage:(UIImage *)image;
 - (void)setSelectedGlyphColor:(UIColor *)color;
 - (void)setSelected:(BOOL)selected;
