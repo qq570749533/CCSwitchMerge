@@ -2,6 +2,7 @@
 #import "CTHeaders.h"
 #import <spawn.h>
 #import <unistd.h>
+#import <objc/runtime.h>
 extern char **environ;
 
 @interface CCSwitchMergeModuleViewController : CCUIMenuModuleViewController
@@ -13,6 +14,7 @@ extern char **environ;
 
 @implementation CCSwitchMergeModuleViewController {
     CoreTelephonyClient *_client;
+    BOOL _expanded;
 }
 - (CoreTelephonyClient *)client {
     if (!_client) {
@@ -23,12 +25,17 @@ extern char **environ;
 }
 - (instancetype)initWithNibName:(NSString *)nib bundle:(NSBundle *)bundle {
     if ((self = [super initWithNibName:nib bundle:bundle])) {
-        self.title = @"CCSwitchData";
+        self.title = @"Sim数据切换";
         @try {
             NSBundle *b = [NSBundle bundleForClass:self.class];
             UIImage *glyph = [UIImage imageNamed:@"CCSwitchMerge" inBundle:b compatibleWithTraitCollection:nil];
             if (glyph) [self setGlyphImage:glyph];
             [self setUseTallLayout:YES];
+            // 全部靠左对齐：缩进布局预留勾选位，未勾选项标题与勾选项对齐
+            if ([self respondsToSelector:@selector(setUseIndentedLayout:)])
+                [self setUseIndentedLayout:YES];
+            if ([self respondsToSelector:@selector(setIndentation:)])
+                [self setIndentation:1];
             [self setSelectedGlyphColor:UIColor.systemBlueColor];
             [self setSelected:YES];
         } @catch (__unused NSException *e) {}
@@ -40,9 +47,68 @@ extern char **environ;
 }
 - (void)willTransitionToExpandedContentMode:(BOOL)animated {
     [super willTransitionToExpandedContentMode:animated];
+    _expanded = YES;
     [self refresh];
 }
+- (void)didTransitionToExpandedContentMode:(BOOL)animated {
+    if ([super respondsToSelector:@selector(didTransitionToExpandedContentMode:)])
+        [super didTransitionToExpandedContentMode:animated];
+}
+- (void)willReturnToExpandedContentModule {
+    if (class_getInstanceMethod([self superclass], @selector(willReturnToExpandedContentModule)))
+        [super willReturnToExpandedContentModule];
+    _expanded = NO;
+}
 - (BOOL)shouldBeginTransitionToExpandedContentModule { return YES; }
+
+// 单击打开面板：把菜单长按手势时长压到近乎单击
+- (void)ccsm_makeTapToExpand {
+    @try {
+        Class cls = self.class;
+        while (cls && cls != NSObject.class) {
+            Ivar ivar = class_getInstanceVariable(cls, "_pressGestureRecognizer");
+            if (ivar) {
+                id gesture = object_getIvar(self, ivar);
+                if ([gesture isKindOfClass:UILongPressGestureRecognizer.class])
+                    [(UILongPressGestureRecognizer *)gesture setMinimumPressDuration:0.05];
+                return;
+            }
+            cls = class_getSuperclass(cls);
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self ccsm_makeTapToExpand];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    _expanded = NO;
+    [self ccsm_makeTapToExpand];
+}
+// 兜底：单击未展开时经 contentModuleContext 请求展开
+- (void)buttonTapped:(id)sender forEvent:(id)event {
+    if (_expanded) return;
+    @try {
+        id context = nil;
+        if ([self respondsToSelector:@selector(contentModuleContext)])
+            context = [self contentModuleContext];
+        NSArray<NSString *> *candidates = @[
+            @"expandModule", @"requestExpansion", @"transitionToExpandedContentModule",
+            @"presentExpandedContentModule", @"expandContentModule",
+            @"requestTransitionToExpandedContentMode", @"beginTransitionToExpandedContentModule"];
+        for (NSString *name in candidates) {
+            SEL sel = NSSelectorFromString(name);
+            if (context && [context respondsToSelector:sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                [context performSelector:sel];
+#pragma clang diagnostic pop
+                return;
+            }
+        }
+    } @catch (__unused NSException *e) {}
+}
 - (BOOL)_canShowWhileLocked { return YES; }
 
 - (void)switchSIM:(CTXPCServiceSubscriptionContext *)ctx {
