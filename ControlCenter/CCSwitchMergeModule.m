@@ -77,9 +77,62 @@ extern char **environ;
         }
     } @catch (__unused NSException *e) {}
 }
+- (void)ccsm_expand {
+    if (_expanded) return;
+    @try {
+        // 模拟系统长按展开手势的 Began/Ended，原生与 CC18/iOS27 容器都走同一展开路径
+        Class cls = self.class;
+        while (cls && cls != NSObject.class) {
+            Ivar ivar = class_getInstanceVariable(cls, "_pressGestureRecognizer");
+            if (ivar) {
+                id gesture = object_getIvar(self, ivar);
+                SEL handle = NSSelectorFromString(@"_handlePressGesture:");
+                if (gesture && [self respondsToSelector:handle]) {
+                    [gesture setValue:@(UIGestureRecognizerStateBegan) forKey:@"state"];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                    [self performSelector:handle withObject:gesture];
+                    [gesture setValue:@(UIGestureRecognizerStateEnded) forKey:@"state"];
+                    [self performSelector:handle withObject:gesture];
+#pragma clang diagnostic pop
+                    return;
+                }
+                break;
+            }
+            cls = class_getSuperclass(cls);
+        }
+    } @catch (__unused NSException *e) {}
+}
+- (void)ccsm_tap:(UITapGestureRecognizer *)tap {
+    if (tap.state == UIGestureRecognizerStateEnded) [self ccsm_expand];
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return YES; }
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self ccsm_makeTapToExpand];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(ccsm_tap:)];
+    tap.cancelsTouchesInView = NO;
+    tap.delegate = (id<UIGestureRecognizerDelegate>)self;
+    [self.view addGestureRecognizer:tap];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (!_expanded) return;
+    // 5G/4G 切换标题居中（对齐原版）
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:self.view];
+    while (stack.count) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        if ([v isKindOfClass:UILabel.class]) {
+            UILabel *label = (UILabel *)v;
+            if ([label.text containsString:@"切换"] && label.superview) {
+                label.textAlignment = NSTextAlignmentCenter;
+                CGRect f = label.frame;
+                f.origin.x = 0; f.size.width = label.superview.bounds.size.width;
+                label.frame = f;
+            }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -88,6 +141,8 @@ extern char **environ;
 }
 // 兜底：单击未展开时经 contentModuleContext 请求展开
 - (void)buttonTapped:(id)sender forEvent:(id)event {
+    if (_expanded) return;
+    [self ccsm_expand];
     if (_expanded) return;
     @try {
         id context = nil;
