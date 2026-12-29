@@ -18,7 +18,6 @@ CCSwitchMergeTool_FILES = Tool/main.m
 CCSwitchMergeTool_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-nullability-completeness
 CCSwitchMergeTool_FRAMEWORKS = Foundation CoreTelephony
 CCSwitchMergeTool_INSTALL_PATH = /usr/local/bin
-CCSwitchMergeTool_CODESIGN_FLAGS = -S$(PWD)/Tool/entitlements.plist
 
 include $(THEOS_MAKE_PATH)/bundle.mk
 include $(THEOS_MAKE_PATH)/tool.mk
