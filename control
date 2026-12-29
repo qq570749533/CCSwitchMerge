@@ -1,0 +1,12 @@
+Package: com.netskao.ccswitchdata
+Name: Sim数据切换
+Version: 1.2-1
+Section: Tweaks
+Maintainer: 一个人的冬季
+Depends: firmware (>= 15.0), mobilesubstrate, com.opa334.ccsupport
+Pre-Depends: rootless-compat(>= 0.9)
+Architecture: iphoneos-arm64e
+Description: 控制中心切换双卡流量 + 5G/4G 合并模块（重写版）
+Author: 一个人的冬季
+Conflicts: netskao.cccellularrate
+Replaces: netskao.cccellularrate

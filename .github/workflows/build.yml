@@ -1,0 +1,89 @@
+name: Build CCSwitchMerge
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+  THEOS: ${{ github.workspace }}/theos
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ v* ]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (intel, 免 brew)
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Environment
+        run: |
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "THEOS_IGNORE_PARALLEL_BUILDING_NOTICE=yes" >> "$HOME/.theosrc"
+
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: theos
+          submodules: recursive
+
+      - name: Install iOS SDK (iPhoneOS 16.5)
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          if [ -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            echo "iPhoneOS16.5.sdk already present"
+            exit 0
+          fi
+          SDK_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$SDK_STAGE"' EXIT
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$SDK_STAGE/sdks"
+          git -C "$SDK_STAGE/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          cp -R "$SDK_STAGE/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          ls -1 "$THEOS/sdks"
+
+      - name: Build Package
+        run: |
+          set -euo pipefail
+          make clean THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+          make all THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+          make stage THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
+          sh scripts/pack-deb.sh
+
+      - name: 校验架构（arm64e）
+        run: |
+          DYLIB=$(find .theos/_ -name 'CCSwitchMergeModule' | head -1)
+          echo "dylib: $DYLIB"
+          python3 - "$DYLIB" <<'PY'
+          import struct, sys
+          d = open(sys.argv[1], 'rb').read()
+          magic = struct.unpack('<I', d[:4])[0]
+          if magic == 0xcafebabe:
+              n = struct.unpack('>I', d[4:8])[0]; off = 8
+              ct = cs = None
+              for i in range(n):
+                  ct, cs, o, s, al = struct.unpack('>iiiii', d[off:off+20]); off += 20
+                  print('slice cputype 0x%x cpusub 0x%x' % (ct & 0xffffffff, cs & 0xffffffff))
+              ct &= 0xffffffff
+          else:
+              m, ct, cs = struct.unpack('<Iii', d[:12]); ct &= 0xffffffff
+              print('thin cputype 0x%x cpusub 0x%x' % (ct, cs & 0xffffffff))
+          assert ct == 0x100000c, 'not arm64e'
+          print('arm64e OK')
+          PY
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ccswitch-merge-deb
+          path: packages/*.deb
+          if-no-files-found: error
