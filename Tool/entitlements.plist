@@ -17,6 +17,14 @@
 		<string>preferences-reset</string>
 		<string>carrier-space</string>
 	</array>
+	<key>com.apple.coretelephony.Identity.get</key>
+	<true/>
+	<key>com.apple.coretelephony.SubscriberInfo.allow</key>
+	<true/>
+	<key>com.apple.CoreTelephony.CommCenterHelper.allow</key>
+	<true/>
+	<key>com.apple.coretelephony.CTDataPlanDeviceInfo.allow</key>
+	<true/>
 	<key>platform-application</key>
 	<true/>
 	<key>com.apple.private.security.no-sandbox</key>

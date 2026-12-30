@@ -2,6 +2,7 @@
 #import "CTHeaders.h"
 #import <spawn.h>
 #import <unistd.h>
+#import <sys/wait.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 extern char **environ;
@@ -28,6 +29,9 @@ extern char **environ;
     NSTimeInterval _ccsmLastTapExpandCheck;
     UIView *_ccsmLastTapExpandSuperview;
     NSString *_ccsmToolPath;
+    NSMutableDictionary<NSNumber *, NSString *> *_ccsmSimTitles;
+    NSArray<NSDictionary *> *_ccsmPlans;
+    BOOL _ccsmPlansLoading;
 }
 - (CoreTelephonyClient *)client {
     if (!_client) {
@@ -62,6 +66,7 @@ extern char **environ;
     [super willTransitionToExpandedContentMode:animated];
     _expanded = YES;
     [self refresh];
+    [self ccsm_fetchPlans];
 }
 - (void)didTransitionToExpandedContentMode:(BOOL)expanded {
     if ([super respondsToSelector:@selector(didTransitionToExpandedContentMode:)])
@@ -378,6 +383,7 @@ extern char **environ;
     if (_ccsmLayingOut) return;
     _ccsmLayingOut = YES;
     [self ccsm_centerHeader];
+    [self ccsm_layoutSIMButtons];
     _ccsmLayingOut = NO;
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -408,16 +414,8 @@ extern char **environ;
                        dispatch_get_main_queue(), ^{ [self refresh]; });
     });
 }
-- (void)switchRate:(long long)rate {
-    NSString *rateStr = [NSString stringWithFormat:@"%lld", rate];
-    if (_ccsmToolPath) {
-        pid_t pid = 0;
-        const char *argv[] = { _ccsmToolPath.UTF8String, rateStr.UTF8String, NULL };
-        posix_spawn(&pid, _ccsmToolPath.UTF8String, NULL, NULL, (char *const *)argv, environ);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [self refresh]; });
-        return;
-    }
+- (NSString *)ccsm_toolPath {
+    if (_ccsmToolPath) return _ccsmToolPath;
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     NSString *bundlePath = [NSBundle bundleForClass:self.class].bundlePath;
     if (bundlePath.length) {
@@ -427,15 +425,181 @@ extern char **environ;
     [candidates addObject:@"/var/jb/usr/local/bin/CCSwitchMergeTool"];
     [candidates addObject:@"/usr/local/bin/CCSwitchMergeTool"];
     for (NSString *path in candidates) {
-        if (access(path.UTF8String, X_OK) != 0) continue;
+        if (access(path.UTF8String, X_OK) == 0) { _ccsmToolPath = path; break; }
+    }
+    return _ccsmToolPath;
+}
+- (void)switchRate:(long long)rate {
+    NSString *path = [self ccsm_toolPath];
+    if (path) {
+        NSString *rateStr = [NSString stringWithFormat:@"%lld", rate];
         pid_t pid = 0;
         const char *argv[] = { path.UTF8String, rateStr.UTF8String, NULL };
-        if (posix_spawn(&pid, path.UTF8String, NULL, NULL, (char *const *)argv, environ) == 0) {
-            _ccsmToolPath = path; break;
-        }
+        posix_spawn(&pid, path.UTF8String, NULL, NULL, (char *const *)argv, environ);
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [self refresh]; });
+}
+
+// 异步跑工具 list，拿每张卡的开启状态（工具带 CommCenter 权限，模块进程没有）
+- (void)ccsm_fetchPlans {
+    if (_ccsmPlansLoading) return;
+    NSString *path = [self ccsm_toolPath];
+    if (!path) return;
+    _ccsmPlansLoading = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray *plans = nil;
+        int pipefd[2];
+        if (pipe(pipefd) == 0) {
+            posix_spawn_file_actions_t actions;
+            posix_spawn_file_actions_init(&actions);
+            posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+            posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+            posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+            pid_t pid = 0;
+            const char *argv[] = { path.UTF8String, "list", NULL };
+            if (posix_spawn(&pid, path.UTF8String, &actions, NULL,
+                            (char *const *)argv, environ) == 0) {
+                close(pipefd[1]);
+                NSMutableData *data = [NSMutableData data];
+                char buf[4096];
+                ssize_t n;
+                while ((n = read(pipefd[0], buf, sizeof(buf))) > 0)
+                    [data appendBytes:buf length:(NSUInteger)n];
+                close(pipefd[0]);
+                int status = 0;
+                waitpid(pid, &status, 0);
+                id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([json isKindOfClass:NSDictionary.class] &&
+                    [json[@"plans"] isKindOfClass:NSArray.class])
+                    plans = json[@"plans"];
+            } else {
+                close(pipefd[0]);
+                close(pipefd[1]);
+            }
+            posix_spawn_file_actions_destroy(&actions);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self = weakSelf;
+            if (!self) return;
+            self->_ccsmPlansLoading = NO;
+            if (plans.count) {
+                self->_ccsmPlans = plans;
+                [self.view setNeedsLayout];
+            }
+        });
+    });
+}
+
+// 行（slot）对应的计划：先按运营商名匹配，匹配不到按顺序对应
+- (NSDictionary *)ccsm_planForSlot:(int)slot {
+    if (!_ccsmPlans.count) return nil;
+    NSString *title = _ccsmSimTitles[@(slot)];
+    if (title.length) {
+        for (NSDictionary *plan in _ccsmPlans) {
+            NSString *name = plan[@"name"];
+            if ([name isKindOfClass:NSString.class] && name.length &&
+                ([name containsString:title] || [title containsString:name]))
+                return plan;
+        }
+    }
+    NSArray<NSNumber *> *slots = [[_ccsmSimTitles allKeys]
+        sortedArrayUsingSelector:@selector(compare:)];
+    NSUInteger pos = [slots indexOfObject:@(slot)];
+    if (pos != NSNotFound && pos < _ccsmPlans.count) return _ccsmPlans[pos];
+    return nil;
+}
+
+- (void)ccsm_toggleSIM:(UIButton *)sender {
+    int slot = (int)sender.tag - 0xCC500;
+    NSDictionary *plan = [self ccsm_planForSlot:slot];
+    NSString *path = [self ccsm_toolPath];
+    if (!plan || !path) return;
+    BOOL enable = ![plan[@"enabled"] boolValue];
+    NSString *index = [NSString stringWithFormat:@"%@", plan[@"index"]];
+    NSString *token = plan[@"token"];
+    if (![token isKindOfClass:NSString.class] || token.length != 64) return;
+    // 先乐观更新按钮文字，稍后重新拉状态校准
+    [sender setTitle:(enable ? @"已开启" : @"已关闭") forState:UIControlStateNormal];
+    sender.enabled = NO;
+    pid_t pid = 0;
+    const char *argv[] = { path.UTF8String, "set", index.UTF8String,
+                           enable ? "on" : "off", token.UTF8String, NULL };
+    posix_spawn(&pid, path.UTF8String, NULL, NULL, (char *const *)argv, environ);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (!self) return;
+        sender.enabled = YES;
+        [self ccsm_fetchPlans];
+        [self refresh];
+    });
+}
+
+// 电信/联通每行右侧加半透明白色方形按钮，显示已开启/已关闭，点按开关该 SIM
+- (void)ccsm_layoutSIMButtons {
+    @try {
+        if (!_ccsmSimTitles.count) return;
+        Class cellClass = objc_getClass("CCUIMenuModuleItemView");
+        if (!cellClass) return;
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:self.view];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if ([v isKindOfClass:cellClass]) {
+                // 找该行标题
+                NSString *rowTitle = nil;
+                NSMutableArray<UIView *> *inner = [NSMutableArray arrayWithObject:v];
+                while (inner.count && !rowTitle) {
+                    UIView *iv = inner.lastObject; [inner removeLastObject];
+                    if ([iv isKindOfClass:UIButton.class]) continue;
+                    if ([iv isKindOfClass:UILabel.class] &&
+                        ((UILabel *)iv).text.length)
+                        rowTitle = ((UILabel *)iv).text;
+                    [inner addObjectsFromArray:iv.subviews];
+                }
+                int slot = 0;
+                for (NSNumber *key in _ccsmSimTitles)
+                    if ([_ccsmSimTitles[key] isEqualToString:rowTitle])
+                        slot = key.intValue;
+                UIButton *button = nil;
+                for (UIView *sub in v.subviews)
+                    if (sub.tag >= 0xCC501 && sub.tag <= 0xCC502)
+                        button = (UIButton *)sub;
+                NSDictionary *plan = slot ? [self ccsm_planForSlot:slot] : nil;
+                if (!slot || !plan) {
+                    button.hidden = YES;
+                    continue;
+                }
+                if (!button) {
+                    button = [UIButton buttonWithType:UIButtonTypeCustom];
+                    button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.25];
+                    button.layer.cornerRadius = 4;
+                    button.layer.masksToBounds = YES;
+                    button.titleLabel.font = [UIFont systemFontOfSize:13];
+                    [button setTitleColor:UIColor.whiteColor
+                                 forState:UIControlStateNormal];
+                    [button setTitleColor:UIColor.whiteColor
+                                 forState:UIControlStateDisabled];
+                    [button addTarget:self action:@selector(ccsm_toggleSIM:)
+                     forControlEvents:UIControlEventTouchUpInside];
+                    [v addSubview:button];
+                }
+                button.tag = 0xCC500 + slot;
+                button.hidden = NO;
+                NSString *text = [plan[@"enabled"] boolValue] ? @"已开启" : @"已关闭";
+                if (![button.currentTitle isEqualToString:text])
+                    [button setTitle:text forState:UIControlStateNormal];
+                CGFloat bw = 62, bh = 28;
+                button.frame = CGRectMake(v.bounds.size.width - bw - 12,
+                                          (v.bounds.size.height - bh) / 2, bw, bh);
+                [v bringSubviewToFront:button];
+                continue;
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+    } @catch (__unused NSException *e) {}
 }
 
 - (NSArray<CCUIMenuModuleItem *> *)updatedMenuItems {
@@ -447,6 +611,7 @@ extern char **environ;
     long long currentSlot = current ? current.slotID : -1;
 
     // 双卡流量切换
+    _ccsmSimTitles = [NSMutableDictionary dictionary];
     for (int slot = 1; slot <= 2; slot++) {
         CTXPCServiceSubscriptionContext *ctx = nil;
         @try { ctx = [CTXPCServiceSubscriptionContext contextWithSlot:slot]; }
@@ -461,6 +626,7 @@ extern char **environ;
         if (absent) continue;
         if (!label.length && !status.length) continue;
         NSString *title = label.length ? label : [NSString stringWithFormat:@"SIM %d", slot];
+        _ccsmSimTitles[@(slot)] = title;
         __weak typeof(self) weakSelf = self;
         CCUIMenuModuleItem *item = [[CCUIMenuModuleItem alloc]
             initWithTitle:title
