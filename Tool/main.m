@@ -172,25 +172,19 @@ static BOOL CCSMCallBoolSetter(id client, NSString *selName, id arg, BOOL value)
         if (type[0] == 'v') {
             void (*imp)(id, SEL, id, BOOL) = (void (*)(id, SEL, id, BOOL))objc_msgSend;
             imp(client, sel, arg, value);
-        } else {
-            id (*imp)(id, SEL, id, BOOL) = (id (*)(id, SEL, id, BOOL))objc_msgSend;
-            (void)imp(client, sel, arg, value);
+            return YES;
         }
-        return YES;
+        // 这批 setter 返回 NSError*：非 nil 就是失败（1.2-9 吞掉 error，
+        // descriptor 不对时独立 5G 没关掉还误报成功，系统随即拒绝降 LTE）
+        id (*imp)(id, SEL, id, BOOL) = (id (*)(id, SEL, id, BOOL))objc_msgSend;
+        return imp(client, sel, arg, value) == nil;
     } @catch (__unused NSException *e) {}
     return NO;
 }
 
-static id CCSMDescriptorForContext(id client, id ctx) {
-    SEL sel = NSSelectorFromString(@"getCurrentDataServiceDescriptorSync:");
-    if ([client respondsToSelector:sel]) {
-        @try {
-            NSError *err = nil;
-            id (*imp)(id, SEL, NSError **) = (id (*)(id, SEL, NSError **))objc_msgSend;
-            id descriptor = imp(client, sel, &err);
-            if (descriptor) return descriptor;
-        } @catch (__unused NSException *e) {}
-    }
+// 与设置「语音与数据」一致：descriptor 由 context 现造，
+// 不要用 getCurrentDataServiceDescriptorSync（拿到的 descriptor 关不掉独立 5G）
+static id CCSMDescriptorForContext(id ctx) {
     Class cls = NSClassFromString(@"CTServiceDescriptor");
     SEL make = NSSelectorFromString(@"descriptorWithSubscriptionContext:");
     if (cls && [cls respondsToSelector:make]) {
@@ -202,52 +196,52 @@ static id CCSMDescriptorForContext(id client, id ctx) {
     return nil;
 }
 
-// 独立 5G 语音（VoNR）开关：先试已知命名，再运行时枚举 CoreTelephonyClient
-// 的方法表找含 vonr 的 setter（验签名后才调），找不到就跳过不影响其它项
-static void CCSMSetVoNR(id client, id descriptor, id ctx, BOOL enable) {
-    NSArray<NSString *> *known = @[
-        @"setSupportsVoNR:enabled:", @"setVoNR:enabled:",
-        @"setVoiceOver5GStandalone:enabled:",
-        @"setSupportsVoiceOver5GStandalone:enabled:",
-        @"setVoNR:enable:", @"setSupportsVoNR:enable:",
-    ];
-    for (NSString *name in known) {
-        if (CCSMCallBoolSetter(client, name, descriptor, enable)) return;
-        if (CCSMCallBoolSetter(client, name, ctx, enable)) return;
-    }
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(object_getClass(client), &count);
-    for (unsigned int i = 0; i < count; i++) {
-        NSString *name = NSStringFromSelector(method_getName(methods[i]));
-        NSString *lower = name.lowercaseString;
-        if (![lower hasPrefix:@"set"] || ![lower containsString:@"vonr"]) continue;
-        if (CCSMCallBoolSetter(client, name, descriptor, enable) ||
-            CCSMCallBoolSetter(client, name, ctx, enable))
-            break;
-    }
-    free(methods);
+// 独立 5G 语音（VoNR）：设置页 PSUIVoNRSwitchSpecifier 实际调
+// setCapabilityVoNR:<context> enabled:（参数是 context 不是 descriptor）
+static void CCSMSetVoNR(id client, id ctx, BOOL enable) {
+    CCSMCallBoolSetter(client, @"setCapabilityVoNR:enabled:", ctx, enable);
+}
+
+static void CCSMWait(double seconds) {
+    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
 }
 
 // 5G = 自动 5G（Smart Data）+ 独立 5G 开 + 独立 5G 语音开；
 // 4G = 4G + 独立 5G/语音关（与设置「语音与数据」图示一致）
-static void CCSMApplyRate(id client, id ctx, long long rate) {
-    id descriptor = CCSMDescriptorForContext(client, ctx);
+static void CCSMApplyRate(CoreTelephonyClient *client, id ctx, long long rate) {
+    id descriptor = CCSMDescriptorForContext(ctx);
     if (rate == 4) {
         [client setMaxDataRate:ctx rate:4];
-        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+        CCSMWait(0.4);
         // 自动 5G：maxDataRate=5G 之上再开 Smart Data（不开就是「启用 5G」）
-        if (!CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", descriptor, YES))
-            CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", ctx, YES);
-        if (!CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", descriptor, YES))
-            CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", ctx, YES);
-        CCSMSetVoNR(client, descriptor, ctx, YES);
+        CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", descriptor, YES);
+        CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", descriptor, YES);
+        CCSMSetVoNR(client, ctx, YES);
+        CCSMWait(0.4);
+        // 读回确认速率真的到 5G，没到就再设一次并补开 Smart
+        NSError *err = nil;
+        if ([client getMaxDataRate:ctx error:&err] != 4) {
+            [client setMaxDataRate:ctx rate:4];
+            CCSMWait(0.4);
+            CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", descriptor, YES);
+        }
     } else if (rate == 3) {
-        CCSMSetVoNR(client, descriptor, ctx, NO);
-        if (!CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", descriptor, NO))
-            CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", ctx, NO);
-        if (!CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", descriptor, NO))
-            CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", ctx, NO);
-        [client setMaxDataRate:ctx rate:3];
+        // 先关独立 5G 语音/独立 5G/Smart 再降 LTE：独立开着时系统拒绝降速，
+        // 1.2-9 只关掉 Smart 就停在「启用 5G」
+        CCSMSetVoNR(client, ctx, NO);
+        CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", descriptor, NO);
+        CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", descriptor, NO);
+        CCSMWait(0.4);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            [client setMaxDataRate:ctx rate:3];
+            CCSMWait(0.5);
+            NSError *err = nil;
+            if ([client getMaxDataRate:ctx error:&err] == 3) break;
+            // 还没降下去：再关一次独立 5G 后重试
+            CCSMSetVoNR(client, ctx, NO);
+            CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", descriptor, NO);
+            CCSMWait(0.4);
+        }
     } else {
         [client setMaxDataRate:ctx rate:rate];
     }
