@@ -30,6 +30,8 @@ extern char **environ;
     UIView *_ccsmLastTapExpandSuperview;
     NSString *_ccsmToolPath;
     NSMutableDictionary<NSNumber *, NSString *> *_ccsmSimTitles;
+    NSMutableDictionary<NSNumber *, NSString *> *_ccsmRateTitles;
+    long long _ccsmCurrentRate;
     NSArray<NSDictionary *> *_ccsmPlans;
     BOOL _ccsmPlansLoading;
 }
@@ -538,7 +540,17 @@ extern char **environ;
     });
 }
 
-// 电信/联通每行右侧加半透明白色方形按钮，显示已开启/已关闭，点按开关该 SIM
+- (void)ccsm_toggleRate:(UIButton *)sender {
+    long long rate = (long long)sender.tag - 0xCC510;
+    if (rate < 1 || rate > 4 || rate == _ccsmCurrentRate) return;
+    // 先乐观更新，switchRate 完成后 refresh 校准勾选与按钮
+    _ccsmCurrentRate = rate;
+    [sender setTitle:@"已开启" forState:UIControlStateNormal];
+    [self.view setNeedsLayout];
+    [self switchRate:rate];
+}
+
+// 电信/联通、5G/4G 每行右侧加半透明白色方形按钮，显示已开启/已关闭
 - (void)ccsm_layoutSIMButtons {
     @try {
         if (!_ccsmSimTitles.count) return;
@@ -563,12 +575,18 @@ extern char **environ;
                 for (NSNumber *key in _ccsmSimTitles)
                     if ([_ccsmSimTitles[key] isEqualToString:rowTitle])
                         slot = key.intValue;
+                long long rate = 0;
+                if (!slot)
+                    for (NSNumber *key in _ccsmRateTitles)
+                        if ([_ccsmRateTitles[key] isEqualToString:rowTitle])
+                            rate = key.longLongValue;
                 UIButton *button = nil;
                 for (UIView *sub in v.subviews)
-                    if (sub.tag >= 0xCC501 && sub.tag <= 0xCC502)
+                    if (sub.tag >= 0xCC501 && sub.tag <= 0xCC51F)
                         button = (UIButton *)sub;
                 NSDictionary *plan = slot ? [self ccsm_planForSlot:slot] : nil;
-                if (!slot || !plan) {
+                BOOL isRate = (!slot && rate > 0 && _ccsmCurrentRate > 0);
+                if (!plan && !isRate) {
                     button.hidden = YES;
                     continue;
                 }
@@ -582,13 +600,19 @@ extern char **environ;
                                  forState:UIControlStateNormal];
                     [button setTitleColor:UIColor.whiteColor
                                  forState:UIControlStateDisabled];
-                    [button addTarget:self action:@selector(ccsm_toggleSIM:)
-                     forControlEvents:UIControlEventTouchUpInside];
                     [v addSubview:button];
                 }
-                button.tag = 0xCC500 + slot;
+                [button removeTarget:self action:NULL
+                    forControlEvents:UIControlEventTouchUpInside];
+                [button addTarget:self
+                           action:(isRate ? @selector(ccsm_toggleRate:)
+                                           : @selector(ccsm_toggleSIM:))
+                 forControlEvents:UIControlEventTouchUpInside];
+                button.tag = isRate ? (NSInteger)(0xCC510 + rate) : (0xCC500 + slot);
                 button.hidden = NO;
-                NSString *text = [plan[@"enabled"] boolValue] ? @"已开启" : @"已关闭";
+                BOOL on = isRate ? (rate == _ccsmCurrentRate)
+                                 : [plan[@"enabled"] boolValue];
+                NSString *text = on ? @"已开启" : @"已关闭";
                 if (![button.currentTitle isEqualToString:text])
                     [button setTitle:text forState:UIControlStateNormal];
                 CGFloat bw = 62, bh = 28;
@@ -660,6 +684,8 @@ extern char **environ;
     dispatch_once(&once, ^{ names = @{@4: @"5G", @3: @"4G", @2: @"3G", @1: @"2G"}; });
     NSMutableArray<NSNumber *> *shown = [NSMutableArray array];
     for (NSNumber *r in sorted) if (names[r]) [shown addObject:r];
+    _ccsmRateTitles = [NSMutableDictionary dictionary];
+    _ccsmCurrentRate = currentRate;
     if (shown.count) {
         NSString *header = (shown.count >= 2)
             ? [NSString stringWithFormat:@"%@/%@ 切换", names[shown[0]], names[shown[1]]]
@@ -669,6 +695,7 @@ extern char **environ;
         [items addObject:headerItem];
         for (NSNumber *r in shown) {
             long long rate = r.longLongValue;
+            _ccsmRateTitles[r] = names[r];
             __weak typeof(self) weakSelf = self;
             CCUIMenuModuleItem *item = [[CCUIMenuModuleItem alloc]
                 initWithTitle:names[r]
