@@ -3,7 +3,24 @@
 #import <spawn.h>
 #import <unistd.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#import <stdarg.h>
 extern char **environ;
+
+static void CCLog(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
+    NSArray *paths = @[@"/var/mobile/CCSwitchMerge-probe.log", @"/var/jb/var/mobile/CCSwitchMerge-probe.log"];
+    for (NSString *p in paths) {
+        @try {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
+            if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+            else { [line writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+        } @catch (__unused NSException *e) {}
+    }
+}
 
 @interface CCSwitchMergeModuleViewController : CCUIMenuModuleViewController
 @end
@@ -12,10 +29,17 @@ extern char **environ;
 @interface CCSwitchMergeModule : NSObject <CCUIContentModule>
 @end
 
+@interface CCSwitchMergeModuleViewController ()
+@property (nonatomic, strong) id moduleContext;
+@end
+static BOOL _ccsmReentrancy = NO;
+
 @implementation CCSwitchMergeModuleViewController {
     CoreTelephonyClient *_client;
     BOOL _expanded;
-    UILongPressGestureRecognizer *_ccsmPress;
+    UITapGestureRecognizer *_ccsmTap;
+    NSTimeInterval _lastOpenTime;
+    BOOL _ccsmLayingOut;
 }
 - (CoreTelephonyClient *)client {
     if (!_client) {
@@ -51,9 +75,11 @@ extern char **environ;
     _expanded = YES;
     [self refresh];
 }
-- (void)didTransitionToExpandedContentMode:(BOOL)animated {
+- (void)didTransitionToExpandedContentMode:(BOOL)expanded {
     if ([super respondsToSelector:@selector(didTransitionToExpandedContentMode:)])
-        [super didTransitionToExpandedContentMode:animated];
+        [super didTransitionToExpandedContentMode:expanded];
+    // 系统收起/回到折叠态时复位，避免下一次单击被 _expanded 卡死
+    if (!expanded) _expanded = NO;
 }
 - (void)willReturnToExpandedContentModule {
     if (class_getInstanceMethod([self superclass], @selector(willReturnToExpandedContentModule)))
@@ -64,25 +90,17 @@ extern char **environ;
 - (BOOL)shouldPerformClickInteraction { return YES; }
 - (BOOL)shouldPerformHoverInteraction { return YES; }
 
-// 单击打开面板：
-// 上一版失败原因：给系统手势 KVC 伪造 state 调 _handlePressGesture:，
-// state 只读、伪造不生效（异常被吞），且 press 手势可能在 viewWillAppear 后才创建/被重置，
-// 0.05s 时长没真正落到生效的手势上。
-// 这版：自装一个真实的 0.01s 长按手势，Began 时把这个真实手势交给系统
-// _handlePressGesture:（state/location 都是真的），原生与 CC18/iOS27 走同一展开路径；
-// 同时反复把层级里所有长按手势时长压到 0.01 兜底。
+// 遍历视图树，把系统自带的长按手势时长压到接近 0，保证短按即可被系统识别
 - (void)ccsm_makeTapToExpand {
     @try {
         NSMutableArray<UIView *> *stack = [NSMutableArray array];
         if (self.view) [stack addObject:self.view];
-        // 容器视图上的手势也压（CC18 容器可能把长按装在 superview 上）
         UIView *sup = self.view.superview;
         for (int i = 0; sup && i < 3; i++, sup = sup.superview) [stack addObject:sup];
         while (stack.count) {
             UIView *v = stack.lastObject; [stack removeLastObject];
             for (UIGestureRecognizer *g in v.gestureRecognizers) {
-                if ([g isKindOfClass:UILongPressGestureRecognizer.class] &&
-                    g != _ccsmPress) {
+                if ([g isKindOfClass:UILongPressGestureRecognizer.class]) {
                     [(UILongPressGestureRecognizer *)g setMinimumPressDuration:0.01];
                     [(UILongPressGestureRecognizer *)g setAllowableMovement:100];
                 }
@@ -91,80 +109,297 @@ extern char **environ;
         }
     } @catch (__unused NSException *e) {}
 }
-- (void)ccsm_press:(UILongPressGestureRecognizer *)press {
-    if (press.state == UIGestureRecognizerStateBegan && !_expanded) {
+
+// 收集 responder 链上的全部对象（superview 包装层 + nextResponder 链）
+- (NSMutableArray<id> *)ccsm_responders {
+    NSMutableArray<id> *chain = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    UIView *v = self.view;
+    while (v) {
+        if (![seen containsObject:v]) { [chain addObject:v]; [seen addObject:v]; }
+        v = v.superview;
+    }
+    id r = self.view;
+    while (r) {
+        if (![seen containsObject:r]) { [chain addObject:r]; [seen addObject:r]; }
+        r = [r nextResponder];
+    }
+    return chain;
+}
+// 剥开 CC18 包装 context，沿 ivar 找响应 requestExpandModule 的内层原生 context
+- (id)ccsm_nativeContextFrom:(id)obj visited:(NSMutableSet *)visited {
+    if (!obj || [visited containsObject:obj]) return nil;
+    [visited addObject:obj];
+    if ([obj respondsToSelector:@selector(requestExpandModule)]) return obj;
+    // 遍历实例变量
+    unsigned int n = 0;
+    Ivar *ivars = class_copyIvarList(object_getClass(obj), &n);
+    for (unsigned int i = 0; i < n; i++) {
+        Ivar iv = ivars[i];
+        const char *name = ivar_getName(iv);
+        if (!name) continue;
         @try {
-            SEL handle = NSSelectorFromString(@"_handlePressGesture:");
-            if ([self respondsToSelector:handle]) {
+            id inner = object_getIvar(obj, iv);
+            id hit = [self ccsm_nativeContextFrom:inner visited:visited];
+            if (hit) { free(ivars); return hit; }
+        } @catch (__unused NSException *e) {}
+    }
+    free(ivars);
+    // 遍历常见属性选择器
+    NSArray<NSString *> *props = @[@"contentModuleContext", @"moduleContext",
+        @"context", @"_innerContext", @"innerContext", @"inner"];
+    for (NSString *p in props) {
+        SEL sel = NSSelectorFromString(p);
+        if ([obj respondsToSelector:sel]) {
+            @try {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                [self performSelector:handle withObject:press];
+                id inner = [obj performSelector:sel];
 #pragma clang diagnostic pop
+                id hit = [self ccsm_nativeContextFrom:inner visited:visited];
+                if (hit) return hit;
+            } @catch (__unused NSException *e) {}
+        }
+    }
+    return nil;
+}
+- (id)ccsmContext {
+    // 优先系统在控制器上注入的原生 context，兜底 Module 转发的包装 context
+    id native = nil;
+    @try {
+        if ([self respondsToSelector:@selector(contentModuleContext)])
+            native = [self contentModuleContext];
+    } @catch (__unused NSException *e) {}
+    if (!native) native = _moduleContext;
+    if (native) {
+        NSMutableSet *v = [NSMutableSet set];
+        id inner = [self ccsm_nativeContextFrom:native visited:v];
+        if (inner) native = inner;
+    }
+    return native;
+}
+- (void)ccsm_openPanel {
+    if (_expanded) return;
+    if (_ccsmReentrancy) { CCLog(@"openPanel: reentrant, skip"); return; }
+    // 去抖：0.5s 内手势/点击回调重复触发只认一次，避免互相竞争
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - _lastOpenTime < 0.5) { CCLog(@"openPanel: debounce skip"); return; }
+
+    id context = [self ccsmContext];
+    CCLog(@"openPanel: self=%@ context=%@",
+          NSStringFromClass(self.class),
+          context ? NSStringFromClass([context class]) : @"nil");
+
+    // 第一步：沿 responder 链找 CC18 展开容器入口（带参）
+    NSArray<NSString *> *expandSels = @[
+        @"_expandFromClickInteraction:", @"expandFromClickInteraction:",
+        @"expandModuleAnimated:", @"_expandModuleAnimated:",
+        @"requestExpandModule"];
+    // 第二步：沿 responder 链找弹菜单入口（无参）
+    NSArray<NSString *> *menuSels = @[
+        @"performTapFromLongPress", @"presentContextMenu",
+        @"presentContextMenuForInteraction", @"presentMenu",
+        @"presentExpandedContentModule"];
+
+    NSMutableArray<id> *responders = [self ccsm_responders];
+    for (id r in responders) {
+        CCLog(@"  responder %@", NSStringFromClass([r class]));
+    }
+
+    BOOL fired = NO;
+
+    // 先在 context 上探测原生展开入口
+    if (context) {
+        SEL nativeExpand = NSSelectorFromString(@"requestExpandModule");
+        if ([context respondsToSelector:nativeExpand]) {
+            _ccsmReentrancy = YES;
+            @try {
+                CCLog(@"  -> invoked context.requestExpandModule");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                [context performSelector:nativeExpand];
+#pragma clang diagnostic pop
+                fired = YES;
+            } @catch (__unused NSException *e) { CCLog(@"  requestExpandModule threw"); }
+            _ccsmReentrancy = NO;
+            _lastOpenTime = now;
+            _expanded = YES;
+            return;
+        }
+    }
+
+    // responder 链展开容器步（独立执行，不影响下一步菜单步）
+    for (NSString *s in expandSels) {
+        SEL sel = NSSelectorFromString(s);
+        for (id r in responders) {
+            if ([r respondsToSelector:sel]) {
+                _ccsmReentrancy = YES;
+                @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                    [r performSelector:sel withObject:nil];
+#pragma clang diagnostic pop
+                    CCLog(@"  -> invoked [%@].%@", NSStringFromClass([r class]), s);
+                    fired = YES;
+                } @catch (__unused NSException *e) { CCLog(@"  %@ threw", s); }
+                _ccsmReentrancy = NO;
+                break;
             }
+        }
+    }
+    // 弹菜单步（独立执行；performTapFromLongPress 会回环 buttonTapped，靠重入标志断递归）
+    for (NSString *s in menuSels) {
+        SEL sel = NSSelectorFromString(s);
+        for (id r in responders) {
+            if ([r respondsToSelector:sel]) {
+                _ccsmReentrancy = YES;
+                @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                    [r performSelector:sel];
+#pragma clang diagnostic pop
+                    CCLog(@"  -> invoked [%@].%@", NSStringFromClass([r class]), s);
+                    fired = YES;
+                } @catch (__unused NSException *e) { CCLog(@"  %@ threw", s); }
+                _ccsmReentrancy = NO;
+                break;
+            }
+        }
+    }
+    if (fired) { _lastOpenTime = now; _expanded = YES; return; }
+
+    // 控制器内部兜底：把真实长按手势交给系统 press 处理
+    SEL handle = NSSelectorFromString(@"_handlePressGesture:");
+    if ([self respondsToSelector:handle]) {
+        CCLog(@"  -> fallback _handlePressGesture:");
+        @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            [self performSelector:handle withObject:nil];
+#pragma clang diagnostic pop
         } @catch (__unused NSException *e) {}
+    } else {
+        CCLog(@"  -> no internal handlePressGesture");
+    }
+}
+- (void)ccsm_tap:(UITapGestureRecognizer *)tap {
+    if (tap.state == UIGestureRecognizerStateRecognized) {
+        CCLog(@"tap recognized");
+        [self ccsm_openPanel];
     }
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return YES; }
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self ccsm_makeTapToExpand];
-    _ccsmPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(ccsm_press:)];
-    _ccsmPress.minimumPressDuration = 0.01;
-    _ccsmPress.allowableMovement = 100;
-    _ccsmPress.cancelsTouchesInView = NO;
-    _ccsmPress.delegate = (id<UIGestureRecognizerDelegate>)self;
-    [self.view addGestureRecognizer:_ccsmPress];
+    _ccsmTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(ccsm_tap:)];
+    _ccsmTap.cancelsTouchesInView = NO;
+    _ccsmTap.delegate = (id<UIGestureRecognizerDelegate>)self;
+    [self.view addGestureRecognizer:_ccsmTap];
+}
+- (void)ccsm_logGestures {
+    @try {
+        NSMutableArray<UIView *> *stack = [NSMutableArray array];
+        if (self.view) [stack addObject:self.view];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            for (UIGestureRecognizer *g in v.gestureRecognizers) {
+                CCLog(@"  gesture %@ on %@", NSStringFromClass(g.class), NSStringFromClass(v.class));
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+    } @catch (__unused NSException *e) {}
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self ccsm_makeTapToExpand];
+    CCLog(@"viewDidAppear");
+    [self ccsm_logGestures];
+    [self ccsm_centerHeader];
+}
+
+- (void)ccsm_centerHeader {
+    // 标题行居中：只对标题所在 cell 用公开 setter 去掉前导勾选缩进，再把标题
+    // 容器/标签撑到整行全宽并居中；不直读私有 ivar、不隐藏前导视图、不写 KVC。
+    @try {
+        UIView *root = self.view;
+        if (!root) return;
+        Class cellClass = objc_getClass("CCUIMenuModuleItemView");
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            @try {
+                if ([v isKindOfClass:UILabel.class]) {
+                    UILabel *label = (UILabel *)v;
+                    if (![label.text containsString:@"切换"]) continue;
+                    UIView *cell = label;
+                    while (cell && cellClass && ![cell isKindOfClass:cellClass]) cell = cell.superview;
+                    if (!cell) continue;
+                    CGFloat cellW = cell.bounds.size.width;
+                    CCLog(@"BEFORE title='%@' cell=%@ cellW=%.1f label=%@",
+                          label.text, NSStringFromClass(cell.class), cellW,
+                          NSStringFromCGRect(label.frame));
+                    // 1) 对该 cell 单独去掉前导缩进（公开 setter，标量 NSUInteger 参数）
+                    SEL indentSel = @selector(setIndentation:);
+                    if ([cell respondsToSelector:indentSel]) {
+                        @try {
+                            void (*imp)(id, SEL, NSUInteger) =
+                                (void(*)(id, SEL, NSUInteger))objc_msgSend;
+                            imp(cell, indentSel, 0);
+                        } @catch (__unused NSException *e) {}
+                    }
+                    // 2) 标记需要重新布局（不在布局周期内同步 layoutIfNeeded，防递归）
+                    @try { [cell setNeedsLayout]; } @catch (__unused NSException *e) {}
+                    // 3) 标题容器与标签撑到整行全宽、居中对齐
+                    UIView *emoji = label.superview;
+                    @try {
+                        if (emoji && emoji != cell) {
+                            CGRect ef = emoji.frame;
+                            ef.origin.x = 0.0; ef.size.width = cellW;
+                            emoji.frame = ef;
+                        }
+                    } @catch (__unused NSException *e) {}
+                    label.textAlignment = NSTextAlignmentCenter;
+                    if (label.attributedText) {
+                        NSMutableAttributedString *mas =
+                            [[NSMutableAttributedString alloc] initWithAttributedString:label.attributedText];
+                        NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+                        ps.alignment = NSTextAlignmentCenter;
+                        [mas addAttribute:NSParagraphStyleAttributeName value:ps
+                                    range:NSMakeRange(0, mas.length)];
+                        label.attributedText = mas;
+                    }
+                    CGRect lf = label.frame;
+                    lf.origin.x = 0.0; lf.size.width = cellW;
+                    label.frame = lf;
+                    CCLog(@"AFTER  label=%@ emoji=%@",
+                          NSStringFromCGRect(label.frame),
+                          emoji ? NSStringFromCGRect(emoji.frame) : @"-");
+                }
+            } @catch (__unused NSException *e) {}
+            [stack addObjectsFromArray:v.subviews];
+        }
+    } @catch (__unused NSException *e) {}
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (!_expanded) { [self ccsm_makeTapToExpand]; return; }
-    // 5G/4G 切换标题居中（对齐原版）
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:self.view];
-    while (stack.count) {
-        UIView *v = stack.lastObject; [stack removeLastObject];
-        if ([v isKindOfClass:UILabel.class]) {
-            UILabel *label = (UILabel *)v;
-            if ([label.text containsString:@"切换"] && label.superview) {
-                label.textAlignment = NSTextAlignmentCenter;
-                CGRect f = label.frame;
-                f.origin.x = 0; f.size.width = label.superview.bounds.size.width;
-                label.frame = f;
-            }
-        }
-        [stack addObjectsFromArray:v.subviews];
-    }
+    if (_ccsmLayingOut) return;
+    _ccsmLayingOut = YES;
+    [self ccsm_centerHeader];
+    _ccsmLayingOut = NO;
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _expanded = NO;
     [self ccsm_makeTapToExpand];
 }
-// 兜底：单击未展开时经 contentModuleContext 请求展开
+// 系统短按回调：直接走展开
 - (void)buttonTapped:(id)sender forEvent:(id)event {
+    CCLog(@"buttonTapped:forEvent:");
+    if (_ccsmReentrancy) return;
     if (_expanded) return;
-    @try {
-        id context = nil;
-        if ([self respondsToSelector:@selector(contentModuleContext)])
-            context = [self contentModuleContext];
-        NSArray<NSString *> *candidates = @[
-            @"expandModule", @"requestExpansion", @"transitionToExpandedContentModule",
-            @"presentExpandedContentModule", @"expandContentModule",
-            @"requestTransitionToExpandedContentMode", @"beginTransitionToExpandedContentModule"];
-        for (NSString *name in candidates) {
-            SEL sel = NSSelectorFromString(name);
-            if (context && [context respondsToSelector:sel]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                [context performSelector:sel];
-#pragma clang diagnostic pop
-                return;
-            }
-        }
-    } @catch (__unused NSException *e) {}
+    [self ccsm_openPanel];
 }
 - (BOOL)_canShowWhileLocked { return YES; }
 // 始终未选中态，避免系统点按/展开时切白底导致白图标看不见
@@ -291,11 +526,18 @@ extern char **environ;
 @implementation CCSwitchMergeModule {
     CCSwitchMergeModuleViewController *_contentViewController;
     CCSwitchMergeModuleBackgroundViewController *_backgroundViewController;
+    id _moduleContext;
+}
+- (void)setContentModuleContext:(id)context {
+    _moduleContext = context;
+    if (_contentViewController) _contentViewController.moduleContext = context;
 }
 - (UIViewController<CCUIContentModuleContentViewController> *)contentViewController {
-    if (!_contentViewController)
+    if (!_contentViewController) {
         _contentViewController = [[CCSwitchMergeModuleViewController alloc]
             initWithNibName:nil bundle:[NSBundle bundleForClass:self.class]];
+        _contentViewController.moduleContext = _moduleContext;
+    }
     return _contentViewController;
 }
 - (UIViewController *)backgroundViewController {
