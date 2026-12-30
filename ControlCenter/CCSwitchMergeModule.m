@@ -25,6 +25,9 @@ extern char **environ;
     BOOL _ccsmReentrancy;
     UILabel *_ccsmHeaderLabel;
     UIView *_ccsmHeaderCell;
+    NSTimeInterval _ccsmLastTapExpandCheck;
+    UIView *_ccsmLastTapExpandSuperview;
+    NSString *_ccsmToolPath;
 }
 - (CoreTelephonyClient *)client {
     if (!_client) {
@@ -86,8 +89,9 @@ extern char **environ;
             UIView *v = stack.lastObject; [stack removeLastObject];
             for (UIGestureRecognizer *g in v.gestureRecognizers) {
                 if ([g isKindOfClass:UILongPressGestureRecognizer.class]) {
-                    [(UILongPressGestureRecognizer *)g setMinimumPressDuration:0.01];
-                    [(UILongPressGestureRecognizer *)g setAllowableMovement:100];
+                    UILongPressGestureRecognizer *lp = (UILongPressGestureRecognizer *)g;
+                    if (lp.minimumPressDuration != 0.01) lp.minimumPressDuration = 0.01;
+                    if (lp.allowableMovement != 100) lp.allowableMovement = 100;
                 }
             }
             [stack addObjectsFromArray:v.subviews];
@@ -318,6 +322,10 @@ extern char **environ;
         _ccsmHeaderCell = cell;
 
         CGFloat cellW = cell.bounds.size.width;
+        // 已居中且整行全宽则跳过，避免每次布局重建 attributedText/重复设 frame
+        if (_ccsmHeaderCell == cell && label.textAlignment == NSTextAlignmentCenter &&
+            label.frame.origin.x == 0 && fabs(label.frame.size.width - cellW) < 0.5)
+            return;
         // 1) 对该 cell 单独去掉前导缩进（公开 setter，标量 NSUInteger 参数）
         SEL indentSel = @selector(setIndentation:);
         if ([cell respondsToSelector:indentSel]) {
@@ -338,8 +346,9 @@ extern char **environ;
                 emoji.frame = ef;
             }
         } @catch (__unused NSException *e) {}
+        BOOL wasCentered = (label.textAlignment == NSTextAlignmentCenter);
         label.textAlignment = NSTextAlignmentCenter;
-        if (label.attributedText) {
+        if (label.attributedText && !wasCentered) {
             NSMutableAttributedString *mas =
                 [[NSMutableAttributedString alloc] initWithAttributedString:label.attributedText];
             NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
@@ -355,7 +364,17 @@ extern char **environ;
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (!_expanded) { [self ccsm_makeTapToExpand]; return; }
+    if (!_expanded) {
+        // 折叠态布局很频繁：同一父视图 0.5s 内只遍历一次手势树
+        NSTimeInterval now = CACurrentMediaTime();
+        if (_ccsmLastTapExpandSuperview != self.view.superview ||
+            now - _ccsmLastTapExpandCheck >= 0.5) {
+            _ccsmLastTapExpandSuperview = self.view.superview;
+            _ccsmLastTapExpandCheck = now;
+            [self ccsm_makeTapToExpand];
+        }
+        return;
+    }
     if (_ccsmLayingOut) return;
     _ccsmLayingOut = YES;
     [self ccsm_centerHeader];
@@ -391,6 +410,14 @@ extern char **environ;
 }
 - (void)switchRate:(long long)rate {
     NSString *rateStr = [NSString stringWithFormat:@"%lld", rate];
+    if (_ccsmToolPath) {
+        pid_t pid = 0;
+        const char *argv[] = { _ccsmToolPath.UTF8String, rateStr.UTF8String, NULL };
+        posix_spawn(&pid, _ccsmToolPath.UTF8String, NULL, NULL, (char *const *)argv, environ);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self refresh]; });
+        return;
+    }
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     NSString *bundlePath = [NSBundle bundleForClass:self.class].bundlePath;
     if (bundlePath.length) {
@@ -403,7 +430,9 @@ extern char **environ;
         if (access(path.UTF8String, X_OK) != 0) continue;
         pid_t pid = 0;
         const char *argv[] = { path.UTF8String, rateStr.UTF8String, NULL };
-        if (posix_spawn(&pid, path.UTF8String, NULL, NULL, (char *const *)argv, environ) == 0) break;
+        if (posix_spawn(&pid, path.UTF8String, NULL, NULL, (char *const *)argv, environ) == 0) {
+            _ccsmToolPath = path; break;
+        }
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [self refresh]; });
@@ -460,7 +489,9 @@ extern char **environ;
     [sorted sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
         return [b compare:a];
     }];
-    NSDictionary<NSNumber *, NSString *> *names = @{@4: @"5G", @3: @"4G", @2: @"3G", @1: @"2G"};
+    static NSDictionary<NSNumber *, NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ names = @{@4: @"5G", @3: @"4G", @2: @"3G", @1: @"2G"}; });
     NSMutableArray<NSNumber *> *shown = [NSMutableArray array];
     for (NSNumber *r in sorted) if (names[r]) [shown addObject:r];
     if (shown.count) {
