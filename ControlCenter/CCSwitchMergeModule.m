@@ -4,23 +4,7 @@
 #import <unistd.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <stdarg.h>
 extern char **environ;
-
-static void CCLog(NSString *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
-    NSArray *paths = @[@"/var/mobile/CCSwitchMerge-probe.log", @"/var/jb/var/mobile/CCSwitchMerge-probe.log"];
-    for (NSString *p in paths) {
-        @try {
-            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
-            if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
-            else { [line writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
-        } @catch (__unused NSException *e) {}
-    }
-}
 
 @interface CCSwitchMergeModuleViewController : CCUIMenuModuleViewController
 @end
@@ -32,14 +16,15 @@ static void CCLog(NSString *fmt, ...) {
 @interface CCSwitchMergeModuleViewController ()
 @property (nonatomic, strong) id moduleContext;
 @end
-static BOOL _ccsmReentrancy = NO;
-
 @implementation CCSwitchMergeModuleViewController {
     CoreTelephonyClient *_client;
     BOOL _expanded;
     UITapGestureRecognizer *_ccsmTap;
     NSTimeInterval _lastOpenTime;
     BOOL _ccsmLayingOut;
+    BOOL _ccsmReentrancy;
+    UILabel *_ccsmHeaderLabel;
+    UIView *_ccsmHeaderCell;
 }
 - (CoreTelephonyClient *)client {
     if (!_client) {
@@ -180,15 +165,12 @@ static BOOL _ccsmReentrancy = NO;
 }
 - (void)ccsm_openPanel {
     if (_expanded) return;
-    if (_ccsmReentrancy) { CCLog(@"openPanel: reentrant, skip"); return; }
+    if (_ccsmReentrancy) return;
     // 去抖：0.5s 内手势/点击回调重复触发只认一次，避免互相竞争
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - _lastOpenTime < 0.5) { CCLog(@"openPanel: debounce skip"); return; }
+    if (now - _lastOpenTime < 0.5) return;
 
     id context = [self ccsmContext];
-    CCLog(@"openPanel: self=%@ context=%@",
-          NSStringFromClass(self.class),
-          context ? NSStringFromClass([context class]) : @"nil");
 
     // 第一步：沿 responder 链找 CC18 展开容器入口（带参）
     NSArray<NSString *> *expandSels = @[
@@ -202,9 +184,6 @@ static BOOL _ccsmReentrancy = NO;
         @"presentExpandedContentModule"];
 
     NSMutableArray<id> *responders = [self ccsm_responders];
-    for (id r in responders) {
-        CCLog(@"  responder %@", NSStringFromClass([r class]));
-    }
 
     BOOL fired = NO;
 
@@ -214,13 +193,12 @@ static BOOL _ccsmReentrancy = NO;
         if ([context respondsToSelector:nativeExpand]) {
             _ccsmReentrancy = YES;
             @try {
-                CCLog(@"  -> invoked context.requestExpandModule");
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
                 [context performSelector:nativeExpand];
 #pragma clang diagnostic pop
                 fired = YES;
-            } @catch (__unused NSException *e) { CCLog(@"  requestExpandModule threw"); }
+            } @catch (__unused NSException *e) {}
             _ccsmReentrancy = NO;
             _lastOpenTime = now;
             _expanded = YES;
@@ -239,9 +217,8 @@ static BOOL _ccsmReentrancy = NO;
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
                     [r performSelector:sel withObject:nil];
 #pragma clang diagnostic pop
-                    CCLog(@"  -> invoked [%@].%@", NSStringFromClass([r class]), s);
                     fired = YES;
-                } @catch (__unused NSException *e) { CCLog(@"  %@ threw", s); }
+                } @catch (__unused NSException *e) {}
                 _ccsmReentrancy = NO;
                 break;
             }
@@ -258,9 +235,8 @@ static BOOL _ccsmReentrancy = NO;
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
                     [r performSelector:sel];
 #pragma clang diagnostic pop
-                    CCLog(@"  -> invoked [%@].%@", NSStringFromClass([r class]), s);
                     fired = YES;
-                } @catch (__unused NSException *e) { CCLog(@"  %@ threw", s); }
+                } @catch (__unused NSException *e) {}
                 _ccsmReentrancy = NO;
                 break;
             }
@@ -271,20 +247,16 @@ static BOOL _ccsmReentrancy = NO;
     // 控制器内部兜底：把真实长按手势交给系统 press 处理
     SEL handle = NSSelectorFromString(@"_handlePressGesture:");
     if ([self respondsToSelector:handle]) {
-        CCLog(@"  -> fallback _handlePressGesture:");
         @try {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
             [self performSelector:handle withObject:nil];
 #pragma clang diagnostic pop
         } @catch (__unused NSException *e) {}
-    } else {
-        CCLog(@"  -> no internal handlePressGesture");
     }
 }
 - (void)ccsm_tap:(UITapGestureRecognizer *)tap {
     if (tap.state == UIGestureRecognizerStateRecognized) {
-        CCLog(@"tap recognized");
         [self ccsm_openPanel];
     }
 }
@@ -297,24 +269,9 @@ static BOOL _ccsmReentrancy = NO;
     _ccsmTap.delegate = (id<UIGestureRecognizerDelegate>)self;
     [self.view addGestureRecognizer:_ccsmTap];
 }
-- (void)ccsm_logGestures {
-    @try {
-        NSMutableArray<UIView *> *stack = [NSMutableArray array];
-        if (self.view) [stack addObject:self.view];
-        while (stack.count) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            for (UIGestureRecognizer *g in v.gestureRecognizers) {
-                CCLog(@"  gesture %@ on %@", NSStringFromClass(g.class), NSStringFromClass(v.class));
-            }
-            [stack addObjectsFromArray:v.subviews];
-        }
-    } @catch (__unused NSException *e) {}
-}
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self ccsm_makeTapToExpand];
-    CCLog(@"viewDidAppear");
-    [self ccsm_logGestures];
     [self ccsm_centerHeader];
 }
 
@@ -325,60 +282,75 @@ static BOOL _ccsmReentrancy = NO;
         UIView *root = self.view;
         if (!root) return;
         Class cellClass = objc_getClass("CCUIMenuModuleItemView");
-        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
-        while (stack.count) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            @try {
-                if ([v isKindOfClass:UILabel.class]) {
-                    UILabel *label = (UILabel *)v;
-                    if (![label.text containsString:@"切换"]) continue;
-                    UIView *cell = label;
-                    while (cell && cellClass && ![cell isKindOfClass:cellClass]) cell = cell.superview;
-                    if (!cell) continue;
-                    CGFloat cellW = cell.bounds.size.width;
-                    CCLog(@"BEFORE title='%@' cell=%@ cellW=%.1f label=%@",
-                          label.text, NSStringFromClass(cell.class), cellW,
-                          NSStringFromCGRect(label.frame));
-                    // 1) 对该 cell 单独去掉前导缩进（公开 setter，标量 NSUInteger 参数）
-                    SEL indentSel = @selector(setIndentation:);
-                    if ([cell respondsToSelector:indentSel]) {
-                        @try {
-                            void (*imp)(id, SEL, NSUInteger) =
-                                (void(*)(id, SEL, NSUInteger))objc_msgSend;
-                            imp(cell, indentSel, 0);
-                        } @catch (__unused NSException *e) {}
+
+        // 判断 view 是否仍挂在 root 层级内（脱离则视为被重建，缓存失效）
+        BOOL (^stillOnRoot)(UIView *) = ^BOOL(UIView *view) {
+            UIView *p = view;
+            while (p && p != root) p = p.superview;
+            return p == root;
+        };
+
+        UILabel *label = _ccsmHeaderLabel;
+        UIView *cell = _ccsmHeaderCell;
+        if (label && !stillOnRoot(label)) { label = nil; cell = nil; }
+        if (cell && !stillOnRoot(cell)) cell = nil;
+
+        if (!label) {
+            NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+            while (stack.count) {
+                UIView *v = stack.lastObject; [stack removeLastObject];
+                @try {
+                    if ([v isKindOfClass:UILabel.class] &&
+                        [((UILabel *)v).text containsString:@"切换"]) {
+                        label = (UILabel *)v;
+                        break;
                     }
-                    // 2) 标记需要重新布局（不在布局周期内同步 layoutIfNeeded，防递归）
-                    @try { [cell setNeedsLayout]; } @catch (__unused NSException *e) {}
-                    // 3) 标题容器与标签撑到整行全宽、居中对齐
-                    UIView *emoji = label.superview;
-                    @try {
-                        if (emoji && emoji != cell) {
-                            CGRect ef = emoji.frame;
-                            ef.origin.x = 0.0; ef.size.width = cellW;
-                            emoji.frame = ef;
-                        }
-                    } @catch (__unused NSException *e) {}
-                    label.textAlignment = NSTextAlignmentCenter;
-                    if (label.attributedText) {
-                        NSMutableAttributedString *mas =
-                            [[NSMutableAttributedString alloc] initWithAttributedString:label.attributedText];
-                        NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
-                        ps.alignment = NSTextAlignmentCenter;
-                        [mas addAttribute:NSParagraphStyleAttributeName value:ps
-                                    range:NSMakeRange(0, mas.length)];
-                        label.attributedText = mas;
-                    }
-                    CGRect lf = label.frame;
-                    lf.origin.x = 0.0; lf.size.width = cellW;
-                    label.frame = lf;
-                    CCLog(@"AFTER  label=%@ emoji=%@",
-                          NSStringFromCGRect(label.frame),
-                          emoji ? NSStringFromCGRect(emoji.frame) : @"-");
-                }
-            } @catch (__unused NSException *e) {}
-            [stack addObjectsFromArray:v.subviews];
+                } @catch (__unused NSException *e) {}
+                [stack addObjectsFromArray:v.subviews];
+            }
         }
+        if (label && !cell) {
+            cell = label;
+            while (cell && cellClass && ![cell isKindOfClass:cellClass]) cell = cell.superview;
+        }
+        if (!label || !cell) return;
+        _ccsmHeaderLabel = label;
+        _ccsmHeaderCell = cell;
+
+        CGFloat cellW = cell.bounds.size.width;
+        // 1) 对该 cell 单独去掉前导缩进（公开 setter，标量 NSUInteger 参数）
+        SEL indentSel = @selector(setIndentation:);
+        if ([cell respondsToSelector:indentSel]) {
+            @try {
+                void (*imp)(id, SEL, NSUInteger) =
+                    (void(*)(id, SEL, NSUInteger))objc_msgSend;
+                imp(cell, indentSel, 0);
+            } @catch (__unused NSException *e) {}
+        }
+        // 2) 标记需要重新布局（不在布局周期内同步 layoutIfNeeded，防递归）
+        @try { [cell setNeedsLayout]; } @catch (__unused NSException *e) {}
+        // 3) 标题容器与标签撑到整行全宽、居中对齐
+        UIView *emoji = label.superview;
+        @try {
+            if (emoji && emoji != cell) {
+                CGRect ef = emoji.frame;
+                ef.origin.x = 0.0; ef.size.width = cellW;
+                emoji.frame = ef;
+            }
+        } @catch (__unused NSException *e) {}
+        label.textAlignment = NSTextAlignmentCenter;
+        if (label.attributedText) {
+            NSMutableAttributedString *mas =
+                [[NSMutableAttributedString alloc] initWithAttributedString:label.attributedText];
+            NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+            ps.alignment = NSTextAlignmentCenter;
+            [mas addAttribute:NSParagraphStyleAttributeName value:ps
+                        range:NSMakeRange(0, mas.length)];
+            label.attributedText = mas;
+        }
+        CGRect lf = label.frame;
+        lf.origin.x = 0.0; lf.size.width = cellW;
+        label.frame = lf;
     } @catch (__unused NSException *e) {}
 }
 - (void)viewDidLayoutSubviews {
@@ -396,7 +368,6 @@ static BOOL _ccsmReentrancy = NO;
 }
 // 系统短按回调：直接走展开
 - (void)buttonTapped:(id)sender forEvent:(id)event {
-    CCLog(@"buttonTapped:forEvent:");
     if (_ccsmReentrancy) return;
     if (_expanded) return;
     [self ccsm_openPanel];
