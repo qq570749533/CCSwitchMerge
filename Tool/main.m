@@ -152,6 +152,107 @@ static int CCSMSetPlan(long index, BOOL enable, NSString *token) {
     return 0;
 }
 
+// 带 (对象, BOOL) 两参的私有 setter：先验签名（参数个数/类型）再调用，
+// 接口不存在或签名不符直接跳过，避免私有接口差异崩溃
+static BOOL CCSMCallBoolSetter(id client, NSString *selName, id arg, BOOL value) {
+    if (!client || !arg || !selName.length) return NO;
+    SEL sel = NSSelectorFromString(selName);
+    if (![client respondsToSelector:sel]) return NO;
+    Method m = class_getInstanceMethod(object_getClass(client), sel);
+    if (!m || method_getNumberOfArguments(m) != 4) return NO;
+    char type[64] = {0};
+    method_getArgumentType(m, 2, type, sizeof(type));
+    if (type[0] != '@') return NO;
+    memset(type, 0, sizeof(type));
+    method_getArgumentType(m, 3, type, sizeof(type));
+    if (type[0] != 'B' && type[0] != 'c') return NO;
+    memset(type, 0, sizeof(type));
+    method_getReturnType(m, type, sizeof(type));
+    @try {
+        if (type[0] == 'v') {
+            void (*imp)(id, SEL, id, BOOL) = (void (*)(id, SEL, id, BOOL))objc_msgSend;
+            imp(client, sel, arg, value);
+        } else {
+            id (*imp)(id, SEL, id, BOOL) = (id (*)(id, SEL, id, BOOL))objc_msgSend;
+            (void)imp(client, sel, arg, value);
+        }
+        return YES;
+    } @catch (__unused NSException *e) {}
+    return NO;
+}
+
+static id CCSMDescriptorForContext(id client, id ctx) {
+    SEL sel = NSSelectorFromString(@"getCurrentDataServiceDescriptorSync:");
+    if ([client respondsToSelector:sel]) {
+        @try {
+            NSError *err = nil;
+            id (*imp)(id, SEL, NSError **) = (id (*)(id, SEL, NSError **))objc_msgSend;
+            id descriptor = imp(client, sel, &err);
+            if (descriptor) return descriptor;
+        } @catch (__unused NSException *e) {}
+    }
+    Class cls = NSClassFromString(@"CTServiceDescriptor");
+    SEL make = NSSelectorFromString(@"descriptorWithSubscriptionContext:");
+    if (cls && [cls respondsToSelector:make]) {
+        @try {
+            id (*imp)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+            return imp(cls, make, ctx);
+        } @catch (__unused NSException *e) {}
+    }
+    return nil;
+}
+
+// 独立 5G 语音（VoNR）开关：先试已知命名，再运行时枚举 CoreTelephonyClient
+// 的方法表找含 vonr 的 setter（验签名后才调），找不到就跳过不影响其它项
+static void CCSMSetVoNR(id client, id descriptor, id ctx, BOOL enable) {
+    NSArray<NSString *> *known = @[
+        @"setSupportsVoNR:enabled:", @"setVoNR:enabled:",
+        @"setVoiceOver5GStandalone:enabled:",
+        @"setSupportsVoiceOver5GStandalone:enabled:",
+        @"setVoNR:enable:", @"setSupportsVoNR:enable:",
+    ];
+    for (NSString *name in known) {
+        if (CCSMCallBoolSetter(client, name, descriptor, enable)) return;
+        if (CCSMCallBoolSetter(client, name, ctx, enable)) return;
+    }
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(object_getClass(client), &count);
+    for (unsigned int i = 0; i < count; i++) {
+        NSString *name = NSStringFromSelector(method_getName(methods[i]));
+        NSString *lower = name.lowercaseString;
+        if (![lower hasPrefix:@"set"] || ![lower containsString:@"vonr"]) continue;
+        if (CCSMCallBoolSetter(client, name, descriptor, enable) ||
+            CCSMCallBoolSetter(client, name, ctx, enable))
+            break;
+    }
+    free(methods);
+}
+
+// 5G = 自动 5G（Smart Data）+ 独立 5G 开 + 独立 5G 语音开；
+// 4G = 4G + 独立 5G/语音关（与设置「语音与数据」图示一致）
+static void CCSMApplyRate(id client, id ctx, long long rate) {
+    id descriptor = CCSMDescriptorForContext(client, ctx);
+    if (rate == 4) {
+        [client setMaxDataRate:ctx rate:4];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+        // 自动 5G：maxDataRate=5G 之上再开 Smart Data（不开就是「启用 5G」）
+        if (!CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", descriptor, YES))
+            CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", ctx, YES);
+        if (!CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", descriptor, YES))
+            CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", ctx, YES);
+        CCSMSetVoNR(client, descriptor, ctx, YES);
+    } else if (rate == 3) {
+        CCSMSetVoNR(client, descriptor, ctx, NO);
+        if (!CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", descriptor, NO))
+            CCSMCallBoolSetter(client, @"setSupports5GStandalone:enabled:", ctx, NO);
+        if (!CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", descriptor, NO))
+            CCSMCallBoolSetter(client, @"setSmartDataMode:enable:", ctx, NO);
+        [client setMaxDataRate:ctx rate:3];
+    } else {
+        [client setMaxDataRate:ctx rate:rate];
+    }
+}
+
 int main(int argc, char *argv[]) {
     @autoreleasepool {
         if (argc < 2) return 1;
@@ -177,7 +278,7 @@ int main(int argc, char *argv[]) {
         CTXPCServiceSubscriptionContext *ctx =
             [client getCurrentDataSubscriptionContextSync:&err];
         if (!ctx) return 1;
-        [client setMaxDataRate:ctx rate:rate];
+        CCSMApplyRate(client, ctx, rate);
         // 给 XPC 一点时间完成
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
     }

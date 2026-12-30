@@ -16,6 +16,8 @@ extern char **environ;
 
 @interface CCSwitchMergeModuleViewController ()
 @property (nonatomic, strong) id moduleContext;
+- (NSDictionary *)ccsm_planForSlot:(int)slot;
+- (void)ccsm_fetchPlans;
 @end
 @implementation CCSwitchMergeModuleViewController {
     CoreTelephonyClient *_client;
@@ -30,10 +32,9 @@ extern char **environ;
     UIView *_ccsmLastTapExpandSuperview;
     NSString *_ccsmToolPath;
     NSMutableDictionary<NSNumber *, NSString *> *_ccsmSimTitles;
-    NSMutableDictionary<NSNumber *, NSString *> *_ccsmRateTitles;
-    long long _ccsmCurrentRate;
     NSTimeInterval _ccsmLastSIMButtonDown;
     NSArray<NSDictionary *> *_ccsmPlans;
+    NSString *_ccsmPlansSignature;
     BOOL _ccsmPlansLoading;
 }
 - (CoreTelephonyClient *)client {
@@ -410,6 +411,9 @@ extern char **environ;
 - (void)switchSIM:(CTXPCServiceSubscriptionContext *)ctx {
     // 点右侧开关按钮时行本身的点按可能同时触发，避免顺带切流量卡
     if (CACurrentMediaTime() - _ccsmLastSIMButtonDown < 1.0) return;
+    // 已关闭的卡行点按不切流量（右侧按钮重新开启后才能选）
+    NSDictionary *plan = [self ccsm_planForSlot:(int)ctx.slotID];
+    if (plan && ![plan[@"enabled"] boolValue]) return;
     CoreTelephonyClient *client = [self client];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
@@ -493,7 +497,16 @@ extern char **environ;
             if (!self) return;
             self->_ccsmPlansLoading = NO;
             if (plans.count) {
+                NSMutableString *sig = [NSMutableString string];
+                for (NSDictionary *plan in plans)
+                    [sig appendFormat:@"%@:%@:%@;", plan[@"index"], plan[@"name"],
+                     plan[@"enabled"]];
                 self->_ccsmPlans = plans;
+                self->_ccsmPlansSignature = sig;
+                // 只有菜单行数少于计划数（被关的卡没行）才重建菜单补行；
+                // 双行都在时只重排按钮文字，避免菜单行反复重建
+                if (plans.count > self->_ccsmSimTitles.count && self->_expanded)
+                    [self refresh];
                 [self.view setNeedsLayout];
             }
         });
@@ -542,21 +555,10 @@ extern char **environ;
         if (!self) return;
         sender.enabled = YES;
         [self ccsm_fetchPlans];
-        [self refresh];
     });
 }
 
-- (void)ccsm_toggleRate:(UIButton *)sender {
-    long long rate = (long long)sender.tag - 0xCC510;
-    if (rate < 1 || rate > 4 || rate == _ccsmCurrentRate) return;
-    // 先乐观更新，switchRate 完成后 refresh 校准勾选与按钮
-    _ccsmCurrentRate = rate;
-    [sender setTitle:@"已开启" forState:UIControlStateNormal];
-    [self.view setNeedsLayout];
-    [self switchRate:rate];
-}
-
-// 电信/联通、5G/4G 每行右侧加半透明白色方形按钮，显示已开启/已关闭
+// 电信/联通每行右侧加半透明白色方形按钮，显示已开启/已关闭（5G/4G 行不加）
 - (void)ccsm_layoutSIMButtons {
     @try {
         if (!_ccsmSimTitles.count) return;
@@ -581,18 +583,12 @@ extern char **environ;
                 for (NSNumber *key in _ccsmSimTitles)
                     if ([_ccsmSimTitles[key] isEqualToString:rowTitle])
                         slot = key.intValue;
-                long long rate = 0;
-                if (!slot)
-                    for (NSNumber *key in _ccsmRateTitles)
-                        if ([_ccsmRateTitles[key] isEqualToString:rowTitle])
-                            rate = key.longLongValue;
                 UIButton *button = nil;
                 for (UIView *sub in v.subviews)
                     if (sub.tag >= 0xCC501 && sub.tag <= 0xCC51F)
                         button = (UIButton *)sub;
                 NSDictionary *plan = slot ? [self ccsm_planForSlot:slot] : nil;
-                BOOL isRate = (!slot && rate > 0 && _ccsmCurrentRate > 0);
-                if (!plan && !isRate) {
+                if (!plan) {
                     button.hidden = YES;
                     continue;
                 }
@@ -612,17 +608,13 @@ extern char **environ;
                     forControlEvents:UIControlEventTouchUpInside];
                 [button removeTarget:self action:NULL
                     forControlEvents:UIControlEventTouchDown];
-                if (!isRate)
-                    [button addTarget:self action:@selector(ccsm_simButtonDown:)
-                     forControlEvents:UIControlEventTouchDown];
-                [button addTarget:self
-                           action:(isRate ? @selector(ccsm_toggleRate:)
-                                           : @selector(ccsm_toggleSIM:))
+                [button addTarget:self action:@selector(ccsm_simButtonDown:)
+                 forControlEvents:UIControlEventTouchDown];
+                [button addTarget:self action:@selector(ccsm_toggleSIM:)
                  forControlEvents:UIControlEventTouchUpInside];
-                button.tag = isRate ? (NSInteger)(0xCC510 + rate) : (0xCC500 + slot);
+                button.tag = 0xCC500 + slot;
                 button.hidden = NO;
-                BOOL on = isRate ? (rate == _ccsmCurrentRate)
-                                 : [plan[@"enabled"] boolValue];
+                BOOL on = [plan[@"enabled"] boolValue];
                 NSString *text = on ? @"已开启" : @"已关闭";
                 if (![button.currentTitle isEqualToString:text])
                     [button setTitle:text forState:UIControlStateNormal];
@@ -645,23 +637,61 @@ extern char **environ;
     @catch (__unused NSException *e) {}
     long long currentSlot = current ? current.slotID : -1;
 
-    // 双卡流量切换
-    _ccsmSimTitles = [NSMutableDictionary dictionary];
+    // 双卡流量切换。关掉一张卡后系统不再返回它的 label/status，
+    // 不能因此把那一行删掉：用上次已知的标题 + 计划列表（CTCellularPlanManager
+    // 里被关的卡仍在）把两行都补齐，右侧按钮才能重新开启。
+    NSDictionary<NSNumber *, NSString *> *prevTitles = [_ccsmSimTitles copy];
+    NSMutableDictionary<NSNumber *, NSString *> *titles =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, CTXPCServiceSubscriptionContext *> *contexts =
+        [NSMutableDictionary dictionary];
     for (int slot = 1; slot <= 2; slot++) {
         CTXPCServiceSubscriptionContext *ctx = nil;
         @try { ctx = [CTXPCServiceSubscriptionContext contextWithSlot:slot]; }
         @catch (__unused NSException *e) {}
         if (!ctx) continue;
+        contexts[@(slot)] = ctx;
         NSString *label = nil, *status = nil;
         @try { NSError *e = nil; label = [client copyLabel:ctx error:&e]; } @catch (__unused NSException *e) {}
         @try { NSError *e = nil; status = [client getSIMStatus:ctx error:&e]; } @catch (__unused NSException *e) {}
         BOOL absent = status.length &&
             ([status containsString:@"NotInserted"] || [status containsString:@"Absent"] ||
              [status containsString:@"NoSIM"]);
-        if (absent) continue;
-        if (!label.length && !status.length) continue;
-        NSString *title = label.length ? label : [NSString stringWithFormat:@"SIM %d", slot];
-        _ccsmSimTitles[@(slot)] = title;
+        if (label.length && !absent) titles[@(slot)] = label;
+        else if (status.length && !absent && !label.length)
+            titles[@(slot)] = [NSString stringWithFormat:@"SIM %d", slot];
+    }
+    if (_ccsmPlans.count) {
+        // 计划列表为准补齐被关的卡：没匹配上可见行的计划，依次填到空缺卡槽
+        NSMutableArray<NSDictionary *> *unmatched = [NSMutableArray array];
+        for (NSDictionary *plan in _ccsmPlans) {
+            NSString *name = plan[@"name"];
+            BOOL matched = NO;
+            for (NSNumber *key in titles)
+                if ([name isKindOfClass:NSString.class] && name.length &&
+                    ([name containsString:titles[key]] ||
+                     [titles[key] containsString:name]))
+                    matched = YES;
+            if (!matched) [unmatched addObject:plan];
+        }
+        for (int slot = 1; slot <= 2 && unmatched.count; slot++) {
+            if (titles[@(slot)] || !contexts[@(slot)]) continue;
+            NSDictionary *plan = unmatched.firstObject;
+            [unmatched removeObjectAtIndex:0];
+            NSString *name = plan[@"name"];
+            titles[@(slot)] = ([name isKindOfClass:NSString.class] && name.length)
+                ? name : (prevTitles[@(slot)] ?: [NSString stringWithFormat:@"SIM %d", slot]);
+        }
+    } else {
+        // 计划还没拉到时用上次标题保住双行（刚关卡后立刻刷新也不丢行）
+        for (NSNumber *key in prevTitles)
+            if (!titles[key] && contexts[key]) titles[key] = prevTitles[key];
+    }
+    _ccsmSimTitles = titles;
+    for (int slot = 1; slot <= 2; slot++) {
+        NSString *title = titles[@(slot)];
+        CTXPCServiceSubscriptionContext *ctx = contexts[@(slot)];
+        if (!title || !ctx) continue;
         __weak typeof(self) weakSelf = self;
         CCUIMenuModuleItem *item = [[CCUIMenuModuleItem alloc]
             initWithTitle:title
@@ -695,8 +725,6 @@ extern char **environ;
     dispatch_once(&once, ^{ names = @{@4: @"5G", @3: @"4G", @2: @"3G", @1: @"2G"}; });
     NSMutableArray<NSNumber *> *shown = [NSMutableArray array];
     for (NSNumber *r in sorted) if (names[r]) [shown addObject:r];
-    _ccsmRateTitles = [NSMutableDictionary dictionary];
-    _ccsmCurrentRate = currentRate;
     if (shown.count) {
         NSString *header = (shown.count >= 2)
             ? [NSString stringWithFormat:@"%@/%@ 切换", names[shown[0]], names[shown[1]]]
@@ -706,7 +734,6 @@ extern char **environ;
         [items addObject:headerItem];
         for (NSNumber *r in shown) {
             long long rate = r.longLongValue;
-            _ccsmRateTitles[r] = names[r];
             __weak typeof(self) weakSelf = self;
             CCUIMenuModuleItem *item = [[CCUIMenuModuleItem alloc]
                 initWithTitle:names[r]
