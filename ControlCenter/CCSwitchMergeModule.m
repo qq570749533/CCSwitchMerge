@@ -32,6 +32,7 @@ extern char **environ;
     NSMutableDictionary<NSNumber *, NSString *> *_ccsmSimTitles;
     NSMutableDictionary<NSNumber *, NSString *> *_ccsmRateTitles;
     long long _ccsmCurrentRate;
+    NSTimeInterval _ccsmLastSIMButtonDown;
     NSArray<NSDictionary *> *_ccsmPlans;
     BOOL _ccsmPlansLoading;
 }
@@ -403,7 +404,12 @@ extern char **environ;
 // 始终未选中态，避免系统点按/展开时切白底导致白图标看不见
 - (void)setSelected:(BOOL)selected { [super setSelected:NO]; }
 
+- (void)ccsm_simButtonDown:(UIButton *)sender {
+    _ccsmLastSIMButtonDown = CACurrentMediaTime();
+}
 - (void)switchSIM:(CTXPCServiceSubscriptionContext *)ctx {
+    // 点右侧开关按钮时行本身的点按可能同时触发，避免顺带切流量卡
+    if (CACurrentMediaTime() - _ccsmLastSIMButtonDown < 1.0) return;
     CoreTelephonyClient *client = [self client];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
@@ -604,6 +610,11 @@ extern char **environ;
                 }
                 [button removeTarget:self action:NULL
                     forControlEvents:UIControlEventTouchUpInside];
+                [button removeTarget:self action:NULL
+                    forControlEvents:UIControlEventTouchDown];
+                if (!isRate)
+                    [button addTarget:self action:@selector(ccsm_simButtonDown:)
+                     forControlEvents:UIControlEventTouchDown];
                 [button addTarget:self
                            action:(isRate ? @selector(ccsm_toggleRate:)
                                            : @selector(ccsm_toggleSIM:))
