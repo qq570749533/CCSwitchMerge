@@ -34,7 +34,6 @@ extern char **environ;
     NSMutableDictionary<NSNumber *, NSString *> *_ccsmSimTitles;
     NSTimeInterval _ccsmLastSIMButtonDown;
     NSArray<NSDictionary *> *_ccsmPlans;
-    NSString *_ccsmPlansSignature;
     BOOL _ccsmPlansLoading;
 }
 - (CoreTelephonyClient *)client {
@@ -294,7 +293,9 @@ extern char **environ;
     @try {
         UIView *root = self.view;
         if (!root) return;
-        Class cellClass = objc_getClass("CCUIMenuModuleItemView");
+        static Class cellClass;
+        static dispatch_once_t cellOnce;
+        dispatch_once(&cellOnce, ^{ cellClass = objc_getClass("CCUIMenuModuleItemView"); });
 
         // 判断 view 是否仍挂在 root 层级内（脱离则视为被重建，缓存失效）
         BOOL (^stillOnRoot)(UIView *) = ^BOOL(UIView *view) {
@@ -444,7 +445,9 @@ extern char **environ;
 - (void)switchRate:(long long)rate {
     NSString *path = [self ccsm_toolPath];
     if (path) {
-        NSString *rateStr = [NSString stringWithFormat:@"%lld", rate];
+        NSString *rateStr = (rate >= 1 && rate <= 4)
+            ? @[@"1", @"2", @"3", @"4"][rate - 1]
+            : [NSString stringWithFormat:@"%lld", rate];
         pid_t pid = 0;
         const char *argv[] = { path.UTF8String, rateStr.UTF8String, NULL };
         posix_spawn(&pid, path.UTF8String, NULL, NULL, (char *const *)argv, environ);
@@ -497,12 +500,7 @@ extern char **environ;
             if (!self) return;
             self->_ccsmPlansLoading = NO;
             if (plans.count) {
-                NSMutableString *sig = [NSMutableString string];
-                for (NSDictionary *plan in plans)
-                    [sig appendFormat:@"%@:%@:%@;", plan[@"index"], plan[@"name"],
-                     plan[@"enabled"]];
                 self->_ccsmPlans = plans;
-                self->_ccsmPlansSignature = sig;
                 // 只有菜单行数少于计划数（被关的卡没行）才重建菜单补行；
                 // 双行都在时只重排按钮文字，避免菜单行反复重建
                 if (plans.count > self->_ccsmSimTitles.count && self->_expanded)
@@ -525,10 +523,11 @@ extern char **environ;
                 return plan;
         }
     }
-    NSArray<NSNumber *> *slots = [[_ccsmSimTitles allKeys]
-        sortedArrayUsingSelector:@selector(compare:)];
-    NSUInteger pos = [slots indexOfObject:@(slot)];
-    if (pos != NSNotFound && pos < _ccsmPlans.count) return _ccsmPlans[pos];
+    if (!_ccsmSimTitles[@(slot)]) return nil;
+    NSUInteger pos = 0;
+    for (NSNumber *key in _ccsmSimTitles)
+        if (key.intValue < slot) pos++;
+    if (pos < _ccsmPlans.count) return _ccsmPlans[pos];
     return nil;
 }
 
@@ -538,7 +537,7 @@ extern char **environ;
     NSString *path = [self ccsm_toolPath];
     if (!plan || !path) return;
     BOOL enable = ![plan[@"enabled"] boolValue];
-    NSString *index = [NSString stringWithFormat:@"%@", plan[@"index"]];
+    NSString *index = [plan[@"index"] stringValue];
     NSString *token = plan[@"token"];
     if (![token isKindOfClass:NSString.class] || token.length != 64) return;
     // 先乐观更新按钮文字，稍后重新拉状态校准
@@ -562,7 +561,9 @@ extern char **environ;
 - (void)ccsm_layoutSIMButtons {
     @try {
         if (!_ccsmSimTitles.count) return;
-        Class cellClass = objc_getClass("CCUIMenuModuleItemView");
+        static Class cellClass;
+        static dispatch_once_t cellOnce;
+        dispatch_once(&cellOnce, ^{ cellClass = objc_getClass("CCUIMenuModuleItemView"); });
         if (!cellClass) return;
         NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:self.view];
         while (stack.count) {
@@ -604,24 +605,29 @@ extern char **environ;
                                  forState:UIControlStateDisabled];
                     [v addSubview:button];
                 }
-                [button removeTarget:self action:NULL
-                    forControlEvents:UIControlEventTouchUpInside];
-                [button removeTarget:self action:NULL
-                    forControlEvents:UIControlEventTouchDown];
-                [button addTarget:self action:@selector(ccsm_simButtonDown:)
-                 forControlEvents:UIControlEventTouchDown];
-                [button addTarget:self action:@selector(ccsm_toggleSIM:)
-                 forControlEvents:UIControlEventTouchUpInside];
-                button.tag = 0xCC500 + slot;
+                // 布局每帧都走：target 只在按钮新建/换卡槽时绑，
+                // frame/置顶只在变化时写，避免每帧重复 remove/add target
+                if (button.tag != 0xCC500 + slot) {
+                    [button removeTarget:self action:NULL
+                        forControlEvents:UIControlEventTouchUpInside];
+                    [button removeTarget:self action:NULL
+                        forControlEvents:UIControlEventTouchDown];
+                    [button addTarget:self action:@selector(ccsm_simButtonDown:)
+                     forControlEvents:UIControlEventTouchDown];
+                    [button addTarget:self action:@selector(ccsm_toggleSIM:)
+                     forControlEvents:UIControlEventTouchUpInside];
+                    button.tag = 0xCC500 + slot;
+                }
                 button.hidden = NO;
                 BOOL on = [plan[@"enabled"] boolValue];
                 NSString *text = on ? @"已开启" : @"已关闭";
                 if (![button.currentTitle isEqualToString:text])
                     [button setTitle:text forState:UIControlStateNormal];
                 CGFloat bw = 62, bh = 28;
-                button.frame = CGRectMake(v.bounds.size.width - bw - 12,
+                CGRect frame = CGRectMake(v.bounds.size.width - bw - 12,
                                           (v.bounds.size.height - bh) / 2, bw, bh);
-                [v bringSubviewToFront:button];
+                if (!CGRectEqualToRect(button.frame, frame)) button.frame = frame;
+                if (v.subviews.lastObject != button) [v bringSubviewToFront:button];
                 continue;
             }
             [stack addObjectsFromArray:v.subviews];
@@ -695,7 +701,7 @@ extern char **environ;
         __weak typeof(self) weakSelf = self;
         CCUIMenuModuleItem *item = [[CCUIMenuModuleItem alloc]
             initWithTitle:title
-               identifier:[NSString stringWithFormat:@"sim-%d", slot]
+               identifier:(slot == 1 ? @"sim-1" : @"sim-2")
                   handler:^{ [weakSelf switchSIM:ctx]; }];
         item.selected = (slot == currentSlot);
         [items addObject:item];
@@ -721,8 +727,12 @@ extern char **environ;
         return [b compare:a];
     }];
     static NSDictionary<NSNumber *, NSString *> *names;
+    static NSDictionary<NSNumber *, NSString *> *rateIDs;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ names = @{@4: @"5G", @3: @"4G", @2: @"3G", @1: @"2G"}; });
+    dispatch_once(&once, ^{
+        names = @{@4: @"5G", @3: @"4G", @2: @"3G", @1: @"2G"};
+        rateIDs = @{@4: @"rate-4", @3: @"rate-3", @2: @"rate-2", @1: @"rate-1"};
+    });
     NSMutableArray<NSNumber *> *shown = [NSMutableArray array];
     for (NSNumber *r in sorted) if (names[r]) [shown addObject:r];
     if (shown.count) {
@@ -737,7 +747,7 @@ extern char **environ;
             __weak typeof(self) weakSelf = self;
             CCUIMenuModuleItem *item = [[CCUIMenuModuleItem alloc]
                 initWithTitle:names[r]
-                   identifier:[NSString stringWithFormat:@"rate-%lld", rate]
+                   identifier:rateIDs[r]
                       handler:^{ [weakSelf switchRate:rate]; }];
             item.selected = (rate == currentRate);
             [items addObject:item];
